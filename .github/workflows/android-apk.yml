@@ -26,8 +26,8 @@ jobs:
 
       - name: Install Android SDK components
         run: |
-          sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'ndk;27.3.13750724'
-
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-34' 'build-tools;34.0.0' 'ndk;27.3.13750724'
+          
       - name: Get SDL2 Android template
         run: |
           git clone --depth 1 --branch release-2.32.10 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/SDL2"
