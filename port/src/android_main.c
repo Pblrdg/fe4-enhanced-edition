@@ -1,4 +1,4 @@
-/* FE4 Enhanced Edition - Android SDL2 bootstrap, 0.1 alpha.
+/* FE4 Enhanced Edition - Android SDL2 bootstrap, 0.2 alpha.
  * Uses the LakeSnes core from FE4 PC Port. No game data is bundled.
  * The original project's MIT notices must be retained.
  */
@@ -10,12 +10,13 @@
 #include "snes.h"
 #include "sha1.h"
 #include "padmap.h"
+#include "fe4wide.h"
 
 #define ROM_SHA1 "2b6eb74646a527ba293b0e004db3e0134a28dc6c"
 #define ROM_BYTES (8 * 1024 * 1024)
 #define RATE 48000
 #define FPS 60.0988
-static uint8_t pixels[512 * 480 * 4];
+static uint32_t wideBuf[FE4WIDE_W * 239];
 static int16_t samples[8192 * 2];
 static char savepath[1024];
 
@@ -100,18 +101,20 @@ int main(int argc, char **argv) {
     if (n != ROM_BYTES || extra != EOF) { error = "Expected the 8 MiB headerless Project Naga ROM."; goto done; }
     char hash[41]; sha1(rom, ROM_BYTES, hash);
     if (strcmp(hash, ROM_SHA1)) { error = "ROM SHA-1 does not match the supported Project Naga build."; goto done; }
+    if (!fe4wide_patchRom(rom, ROM_BYTES)) { error = "Widescreen patch failed."; goto done; }
     s = snes_init();
     if (!s || !snes_loadRom(s, rom, ROM_BYTES)) { error = "ROM load failed."; goto done; }
     free(rom); rom = NULL;
     load_battery(s);
+    fe4wide_attach(s, wideBuf);
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
-    window = SDL_CreateWindow("FE4 Enhanced Edition - 0.1", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 640, 480, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    window = SDL_CreateWindow("FE4 Enhanced Edition - 0.2", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, FE4WIDE_W, 224, SDL_WINDOW_FULLSCREEN_DESKTOP);
     if (!window) { error = SDL_GetError(); goto done; }
     renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
     if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     if (!renderer) { error = SDL_GetError(); goto done; }
-    SDL_RenderSetLogicalSize(renderer, 640, 480);
-    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 512, 448);
+    SDL_RenderSetLogicalSize(renderer, FE4WIDE_W, 224);
+    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, FE4WIDE_W, 224);
     if (!texture) { error = SDL_GetError(); goto done; }
     SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
     SDL_SetTextureScaleMode(texture, SDL_ScaleModeNearest);
@@ -165,8 +168,7 @@ int main(int argc, char **argv) {
             elapsed -= 1.0 / FPS;
         } while (++steps < 3 && elapsed >= 1.0 / FPS);
         if (elapsed >= 3.0 / FPS) elapsed = 0;
-        snes_setPixels(s, pixels);
-        SDL_UpdateTexture(texture, NULL, pixels + 16 * 2048, 2048);
+        SDL_UpdateTexture(texture, NULL, wideBuf, FE4WIDE_W * 4);
         SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
         SDL_RenderClear(renderer); SDL_RenderCopy(renderer, texture, NULL, NULL); SDL_RenderPresent(renderer);
     }
