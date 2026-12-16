@@ -1,0 +1,39 @@
+name: FE4 Android Build
+
+on:
+  push:
+    branches:
+      - android-port
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-arm64:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Check Android NDK
+        run: |
+          echo "$ANDROID_NDK_HOME"
+          ls "$ANDROID_NDK_HOME"
+
+      - name: Compile FE4 ARM64 core
+        working-directory: port
+        run: |
+          mkdir -p work
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          make work/lsrun \
+            CC="$TOOLCHAIN/bin/aarch64-linux-android24-clang" \
+            CFLAGS="-O2 -Wno-format"
+          file work/lsrun
+
+      - name: Upload ARM64 build
+        uses: actions/upload-artifact@v4
+        with:
+          name: FE4-Android-ARM64-Core
+          path: port/work/lsrun
