@@ -1,5 +1,5 @@
 /* FE4 Enhanced Edition - Android SDL2 bootstrap, 0.5 alpha.
- * Uses the LakeSnes core from FE4 PC Port. No game data is bundled.
+ * Uses the LakeSnes core from FE4 PC Port. Includes a fixed screenshot preview.
  * The original project's MIT notices must be retained.
  */
 #include <SDL.h>
@@ -31,6 +31,7 @@ static const char *const display_names[DISPLAY_COUNT]={
 };
 #define DISPLAY_H 224
 #define DISPLAY_W FE4WIDE_W
+#include "fe4_preview.inc"
 static uint32_t display_smooth[DISPLAY_W*2*DISPLAY_H*2];
 static uint32_t display_glow[DISPLAY_W*DISPLAY_H];
 
@@ -126,10 +127,11 @@ static int display_mask_prepare(SDL_Renderer *renderer,DisplayEffects *fx,int pr
 /* Render the entire existing widescreen frame. App overlay is drawn later,
  * so pause text is not affected by the CRT raster. On unsupported graphics
  * paths, return to the original pixel renderer instead of going black. */
-static int display_draw(SDL_Renderer *renderer,SDL_Texture *base,DisplayEffects *fx) {
+static int display_draw(SDL_Renderer *renderer,SDL_Texture *base,DisplayEffects *fx,const SDL_Rect *dst) {
+    const uint32_t *source=dst?preview_pixels:wideBuf;
     const int p=display_setting;
     SDL_Texture *selected=base;
-    const uint32_t *pixels=wideBuf;
+    const uint32_t *pixels=source;
     int crt=p>=DISPLAY_CRT_LIGHT && p<=DISPLAY_CRT_ADVANCED;
     int ok=1;
     if(p==DISPLAY_SMOOTH) {
@@ -141,7 +143,7 @@ static int display_draw(SDL_Renderer *renderer,SDL_Texture *base,DisplayEffects 
             }
         }
         if(fx->smooth) {
-            display_scale2x(wideBuf,display_smooth,DISPLAY_W,DISPLAY_H);
+            display_scale2x(source,display_smooth,DISPLAY_W,DISPLAY_H);
             if(SDL_UpdateTexture(fx->smooth,NULL,display_smooth,DISPLAY_W*2*4)==0)selected=fx->smooth;
             else ok=0;
         } else ok=0;
@@ -149,20 +151,21 @@ static int display_draw(SDL_Renderer *renderer,SDL_Texture *base,DisplayEffects 
     if(crt && !display_mask_prepare(renderer,fx,p))ok=0;
     if(selected==base) {
         if(ok && p==DISPLAY_CRT_ADVANCED) {
-            display_advanced_pixels(wideBuf,display_glow,DISPLAY_W,DISPLAY_H);pixels=display_glow;
+            display_advanced_pixels(source,display_glow,DISPLAY_W,DISPLAY_H);pixels=display_glow;
         }
         int scale=ok && (p==DISPLAY_CRT_CLASSIC||p==DISPLAY_CRT_ADVANCED)?SDL_ScaleModeLinear:SDL_ScaleModeNearest;
         if(SDL_SetTextureScaleMode(base,scale)!=0)ok=0;
         if(SDL_UpdateTexture(base,NULL,pixels,DISPLAY_W*4)!=0)ok=0;
     }
     SDL_SetRenderDrawColor(renderer,0,0,0,255);
+    if(dst) SDL_SetRenderDrawColor(renderer,10,25,49,255);
     SDL_RenderClear(renderer);
-    if(ok && SDL_RenderCopy(renderer,selected,NULL,NULL)!=0)ok=0;
-    if(ok && crt && SDL_RenderCopy(renderer,fx->mask,NULL,NULL)!=0)ok=0;
+    if(ok && SDL_RenderCopy(renderer,selected,NULL,dst)!=0)ok=0;
+    if(ok && crt && SDL_RenderCopy(renderer,fx->mask,NULL,dst)!=0)ok=0;
     if(!ok) {
         SDL_SetTextureScaleMode(base,SDL_ScaleModeNearest);
-        SDL_UpdateTexture(base,NULL,wideBuf,DISPLAY_W*4);
-        SDL_RenderClear(renderer);SDL_RenderCopy(renderer,base,NULL,NULL);
+        SDL_UpdateTexture(base,NULL,source,DISPLAY_W*4);
+        SDL_RenderClear(renderer);SDL_RenderCopy(renderer,base,NULL,dst);
     }
     return ok;
 }
@@ -621,12 +624,16 @@ static int handle_menu(Overlay *m, int a, Snes *s, const char *dir, SDL_AudioDev
 static void draw_overlay(SDL_Renderer *r, Overlay *m, Snes *s, const char *dir, int speeding) {
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     if (m->open && m->display_menu) {
-        /* Full-size filtered frozen game frame stays visible on the right. */
+        /* Full widescreen frame fitted into the right panel. */
+        fill(r,169,49,226,1,206,173,104,255);
+        fill(r,169,175,226,1,206,173,104,255);
+        fill(r,169,50,1,125,206,173,104,255);
+        fill(r,394,50,1,125,206,173,104,255);
         fill(r,0,0,164,224,10,25,49,255);
         fill(r,0,0,400,17,10,25,49,255);
         fill(r,0,207,400,17,10,25,49,255);
         text5(r,8,5,1,"DISPLAY SETTINGS",241,218,170);
-        text5(r,250,5,1,"LIVE PREVIEW",241,218,170);
+        text5(r,250,5,1,"FILTER PREVIEW",241,218,170);
         for(int i=0;i<DISPLAY_COUNT;i++) {
             int y=28+i*26, active=i==display_setting, cursor=i==m->preview;
             if(cursor) fill(r,4,y-4,156,23,44,82,135,255);
@@ -826,7 +833,8 @@ int main(int argc, char **argv) {
         if (menu.open) {
             elapsed = 0; carry = 0;
             int applied=display_setting; if(menu.display_menu) display_setting=menu.preview;
-            int drawn=display_draw(renderer,texture,&display_fx); display_setting=applied;
+            SDL_Rect preview_rect={170,50,224,125};
+            int drawn=display_draw(renderer,texture,&display_fx,menu.display_menu?&preview_rect:NULL); display_setting=applied;
             if(!drawn) { if(!display_failed)notify(&menu,"FILTER UNAVAILABLE - ORIGINAL");display_failed=1; } else display_failed=0;
             draw_overlay(renderer, &menu, s, dir, 1);
             SDL_RenderPresent(renderer); SDL_Delay(16); continue;
@@ -874,7 +882,7 @@ int main(int argc, char **argv) {
             autosave_time = 0;
             notify(&menu, state_io(s, dir, 0, 1) ? "AUTO CHECKPOINT SAVED" : "AUTO SAVE FAILED");
         }
-        if(!display_draw(renderer,texture,&display_fx)) { if(!display_failed)notify(&menu,"FILTER UNAVAILABLE - ORIGINAL");display_failed=1; } else display_failed=0;
+        if(!display_draw(renderer,texture,&display_fx,NULL)) { if(!display_failed)notify(&menu,"FILTER UNAVAILABLE - ORIGINAL");display_failed=1; } else display_failed=0;
         draw_overlay(renderer, &menu, s, dir, speed);
         SDL_RenderPresent(renderer);
     }
