@@ -502,7 +502,8 @@ enum { M_RESUME, M_SLOT, M_SAVE, M_LOAD, M_SPEED, M_AUTO, M_DISPLAY, M_DIFFICULT
        M_HEAL, M_GOLD, M_EXP, M_COUNT };
 enum { ACT_NONE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT, ACT_OK, ACT_BACK, ACT_MENU };
 typedef struct {
-    int open, selected, confirm, block_buttons;
+    int open, selected, confirm, block_buttons, display_menu, preview, startup;
+    Uint32 flash;
     char notice[64];
     Uint32 until;
 } Overlay;
@@ -535,7 +536,7 @@ static int menu_action(const SDL_Event *e, SDL_GameController *pad) {
     }
 }
 static void set_menu(Overlay *m, int open, SDL_AudioDeviceID audio) {
-    m->open = open; m->confirm = 0;
+    m->open = open; m->confirm = 0; m->display_menu=0;
     if (open) m->selected = M_RESUME; else m->block_buttons = 1;
     if (audio) { SDL_ClearQueuedAudio(audio); SDL_PauseAudioDevice(audio, open); }
 }
@@ -544,14 +545,14 @@ static void option_adjust(Overlay *m, int delta, Snes *s) {
     case M_SLOT: slot_setting = (slot_setting + delta + SLOT_COUNT) % SLOT_COUNT; break;
     case M_SPEED: speed_setting = 2 + (speed_setting - 2 + delta + 3) % 3; break;
     case M_AUTO: auto_setting = !auto_setting; break;
-    case M_DISPLAY: display_setting=(display_setting+delta+DISPLAY_COUNT)%DISPLAY_COUNT; break;
+    case M_DISPLAY: m->display_menu=1; m->preview=display_setting; m->flash=0; return;
     case M_DIFFICULTY:
         if(withdrawal.stage) { notify(m,"WAIT OR LOAD RECOVERY"); return; }
         difficulty_setting=(difficulty_setting+delta+DIFF_COUNT)%DIFF_COUNT;
         mode_update_hook(); notify(m,"APPLIES TO NEXT BATTLE"); break;
     case M_DEATH:
         if(withdrawal.stage) { notify(m,"WAIT OR LOAD RECOVERY"); return; }
-        if(!player_map(s) || mode_word(s->ram,0x171a)!=0) { notify(m,"CHANGE ON PLAYER MAP"); return; }
+        if(!m->startup && (!player_map(s) || mode_word(s->ram,0x171a)!=0)) { notify(m,"CHANGE ON PLAYER MAP"); return; }
         if(!casual_setting) {
             /* Explicit confirmation with state and SRAM recovery. */
             m->confirm=M_DEATH+1; return;
@@ -565,12 +566,19 @@ static void option_adjust(Overlay *m, int delta, Snes *s) {
 static int handle_menu(Overlay *m, int a, Snes *s, const char *dir, SDL_AudioDeviceID audio) {
     if (!m->open) { if (a == ACT_MENU) set_menu(m, 1, audio); return 0; }
     if (!a) return 0;
+    if (m->display_menu) {
+        if(a==ACT_BACK || a==ACT_MENU) {m->display_menu=0; return 0;}
+        if(a==ACT_UP || a==ACT_LEFT) m->preview=(m->preview+DISPLAY_COUNT-1)%DISPLAY_COUNT;
+        if(a==ACT_DOWN || a==ACT_RIGHT) m->preview=(m->preview+1)%DISPLAY_COUNT;
+        if(a==ACT_OK) {display_setting=m->preview; m->flash=SDL_GetTicks()+350; if(!save_config()) notify(m,"CONFIG SAVE FAILED");}
+        return 0;
+    }
     if (m->confirm) {
         if (a == ACT_MENU || a == ACT_BACK) { m->confirm = 0; return 0; }
         if (a != ACT_OK) return 0;
         int row = m->confirm - 1; m->confirm = 0;
         if (row == M_DEATH) {
-            if (!player_map(s) || withdrawal.stage || !casual_backup(s,dir) || !state_io(s,dir,CASUAL_SLOT,1)) {
+            if ((!m->startup && !player_map(s)) || withdrawal.stage || !casual_backup(s,dir) || (!m->startup && !state_io(s,dir,CASUAL_SLOT,1))) {
                 notify(m,"CASUAL BACKUP FAILED"); return 0;
             }
             casual_setting=1; mode_update_hook();
@@ -579,7 +587,7 @@ static int handle_menu(Overlay *m, int a, Snes *s, const char *dir, SDL_AudioDev
             notify(m, state_io(s, dir, slot_setting, 1) ? "STATE SAVED" : "SAVE FAILED");
         } else if (row == M_LOAD) {
             if (state_io(s, dir, slot_setting, 0)) {
-                set_menu(m, 0, audio); notify(m, "STATE LOADED"); return 1;
+                m->startup=0; set_menu(m, 0, audio); notify(m, "STATE LOADED"); return 1;
             }
             notify(m, "STATE MISSING OR INVALID");
         } else if (row >= M_HEAL && row <= M_EXP) {
@@ -591,14 +599,15 @@ static int handle_menu(Overlay *m, int a, Snes *s, const char *dir, SDL_AudioDev
         }
         return 0;
     }
-    if (a == ACT_MENU || a == ACT_BACK) { if(withdrawal.stage==4) notify(m,"LOAD A SAFE STATE"); else set_menu(m, 0, audio); return 0; }
+    if (a == ACT_MENU || a == ACT_BACK) { if(withdrawal.stage==4) notify(m,"LOAD A SAFE STATE"); else {m->startup=0; set_menu(m, 0, audio);} return 0; }
     if (a == ACT_UP) { m->selected = (m->selected + M_COUNT - 1) % M_COUNT; return 0; }
     if (a == ACT_DOWN) { m->selected = (m->selected + 1) % M_COUNT; return 0; }
     if (a == ACT_LEFT || a == ACT_RIGHT) { option_adjust(m, a == ACT_LEFT ? -1 : 1,s); return 0; }
     if (a != ACT_OK) return 0;
-    if (m->selected == M_RESUME) { if(withdrawal.stage==4) notify(m,"LOAD A SAFE STATE"); else set_menu(m, 0, audio); }
+    if (m->selected == M_RESUME) { if(withdrawal.stage==4) notify(m,"LOAD A SAFE STATE"); else {m->startup=0; set_menu(m, 0, audio);} }
     else if (m->selected == M_SLOT || m->selected == M_SPEED || m->selected == M_AUTO || m->selected == M_DISPLAY || m->selected == M_ASSIST || m->selected==M_DIFFICULTY || m->selected==M_DEATH) option_adjust(m, 1,s);
     else if (m->selected == M_SAVE) {
+        if(m->startup) {notify(m,"BEGIN GAME FIRST"); return 0;}
         if (slot_setting == 0 || slot_setting >= RECOVERY_SLOT) notify(m, "SELECT MANUAL SLOT");
         else if (slot_exists(dir, slot_setting)) m->confirm = M_SAVE + 1;
         else notify(m, state_io(s, dir, slot_setting, 1) ? "STATE SAVED" : "SAVE FAILED");
@@ -611,16 +620,33 @@ static int handle_menu(Overlay *m, int a, Snes *s, const char *dir, SDL_AudioDev
 }
 static void draw_overlay(SDL_Renderer *r, Overlay *m, Snes *s, const char *dir, int speeding) {
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-    if (m->open) {
+    if (m->open && m->display_menu) {
+        /* Full-size filtered frozen game frame stays visible on the right. */
+        fill(r,0,0,164,224,10,25,49,255);
+        fill(r,0,0,400,17,10,25,49,255);
+        fill(r,0,207,400,17,10,25,49,255);
+        text5(r,8,5,1,"DISPLAY SETTINGS",241,218,170);
+        text5(r,250,5,1,"LIVE PREVIEW",241,218,170);
+        for(int i=0;i<DISPLAY_COUNT;i++) {
+            int y=28+i*26, active=i==display_setting, cursor=i==m->preview;
+            if(cursor) fill(r,4,y-4,156,23,44,82,135,255);
+            if(active) fill(r,4,y-4,2,23,225,190,110,255);
+            if(cursor && active && (Sint32)(m->flash-SDL_GetTicks())>0) fill(r,4,y-4,156,23,105,89,49,255);
+            text5(r,9,y,1,display_names[i],active?255:225,active?224:232,active?150:240);
+            if(active) text5(r,9,y+9,1,"ACTIVE",241,218,170);
+        }
+        text5(r,8,212,1,"D-PAD: PREVIEW   A: APPLY   B: BACK",190,205,225);
+    } else if (m->open) {
         fill(r, 0,0,400,224,0,0,0,150);
         fill(r, 38,8,324,208,14,23,35,250);
         fill(r, 38,8,324,2,206,173,104,255);
-        text5(r, 50, 17, 2, "PAUSED", 241,218,170);
+        text5(r, 50, 17, 2, m->startup?"SETUP":"PAUSED", 241,218,170);
         text5(r, 266, 20, 1, "FE4 ENHANCED", 153,173,195);
         char labels[M_COUNT][42] = {
             "RESUME GAME", "", "SAVE STATE", "LOAD STATE", "", "", "", "", "", "",
             "HEAL PLAYER ARMY", "GOLD 50000 / UNIT", "EXP 99 / UNIT"
         };
+        if(m->startup) snprintf(labels[M_RESUME],sizeof labels[M_RESUME],"BEGIN / CONTINUE GAME");
         if (slot_setting == 0)
             snprintf(labels[M_SLOT], sizeof labels[M_SLOT], "SLOT: AUTO - %s", slot_exists(dir,0) ? "USED" : "EMPTY");
         else if (slot_setting == RECOVERY_SLOT)
@@ -739,7 +765,7 @@ int main(int argc, char **argv) {
     mode_update_hook();
     fe4wide_attach(s, wideBuf);
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
-    window = SDL_CreateWindow("FE4 Enhanced Edition - 0.5", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, FE4WIDE_W, 224, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    window = SDL_CreateWindow("FE4 Enhanced Edition - 0.6 preview", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, FE4WIDE_W, 224, SDL_WINDOW_FULLSCREEN_DESKTOP);
     if (!window) { error = SDL_GetError(); goto done; }
     renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
     if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
@@ -759,6 +785,7 @@ int main(int argc, char **argv) {
     int trigger_chord = 0;
     unsigned shown_withdrawals=0;
     Overlay menu = {0};
+    menu.startup=1; snes_runFrame(s); set_menu(&menu,1,audio);
     double carry = 0.0, elapsed = 0.0, autosave_time = 0.0;
     Uint64 freq = SDL_GetPerformanceFrequency(), last = SDL_GetPerformanceCounter();
     while (running) {
@@ -792,13 +819,15 @@ int main(int argc, char **argv) {
         if (paused) { elapsed = 0; SDL_Delay(20); continue; }
         /* R3 or F1/Esc opens the menu, with L2+R2 as a handheld fallback. */
         int chord = pad && pad_input_down(pad, PAD_LT) && pad_input_down(pad, PAD_RT);
-        if (chord && !trigger_chord && withdrawal.stage!=4) set_menu(&menu, !menu.open, audio);
+        if (chord && !trigger_chord && withdrawal.stage!=4) {if(menu.display_menu) menu.display_menu=0; else if(!menu.startup) set_menu(&menu, !menu.open, audio);}
         trigger_chord = chord;
         uint16_t input = buttons(pad);
         if (menu.block_buttons && !input && !chord && !(pad && pad_input_down(pad,PAD_RT))) menu.block_buttons = 0;
         if (menu.open) {
             elapsed = 0; carry = 0;
-            if(!display_draw(renderer,texture,&display_fx)) { if(!display_failed)notify(&menu,"FILTER UNAVAILABLE - ORIGINAL");display_failed=1; } else display_failed=0;
+            int applied=display_setting; if(menu.display_menu) display_setting=menu.preview;
+            int drawn=display_draw(renderer,texture,&display_fx); display_setting=applied;
+            if(!drawn) { if(!display_failed)notify(&menu,"FILTER UNAVAILABLE - ORIGINAL");display_failed=1; } else display_failed=0;
             draw_overlay(renderer, &menu, s, dir, 1);
             SDL_RenderPresent(renderer); SDL_Delay(16); continue;
         }
