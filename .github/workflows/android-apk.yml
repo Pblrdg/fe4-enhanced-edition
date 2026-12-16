@@ -51,7 +51,7 @@ jobs:
           include $(CLEAR_VARS)
           LOCAL_MODULE := main
           LOCAL_C_INCLUDES := $(LOCAL_PATH)/../SDL/include $(LOCAL_PATH)/fe4 $(LOCAL_PATH)/fe4/snes
-          LOCAL_SRC_FILES := fe4/android_main.c fe4/sha1.c fe4/fe4wide.c fe4/music.c \
+          LOCAL_SRC_FILES := fe4/android_main.c fe4/sha1.c fe4/fe4wide.c fe4/music.c fe4/cheats.c \
             fe4/snes/spc.c fe4/snes/dsp.c fe4/snes/apu.c fe4/snes/cpu.c \
             fe4/snes/dma.c fe4/snes/ppu.c fe4/snes/cart.c fe4/snes/cx4.c \
             fe4/snes/input.c fe4/snes/statehandler.c fe4/snes/snes.c fe4/snes/snes_other.c
@@ -67,11 +67,11 @@ jobs:
           s = p.read_text()
           s = s.replace('compileSdkVersion 34', 'compileSdkVersion 34\n    ndkVersion "27.3.13750724"')
           s = s.replace('minSdkVersion 19', 'applicationId "com.pblrdg.fe4enhanced"\n        minSdkVersion 24')
-          s = s.replace('versionName "1.0"', 'versionName "0.2-alpha"')
+          s = s.replace('versionName "1.0"', 'versionName "0.5-alpha"')
           import re
-          s, version_code_changes = re.subn(r'(?m)^([ \t]*versionCode[ \t]+)\d+[ \t]*$', r'\g<1>2', s, count=1)
+          s, version_code_changes = re.subn(r'(?m)^([ \t]*versionCode[ \t]+)\d+[ \t]*$', r'\g<1>5', s, count=1)
           assert version_code_changes == 1
-          assert 'versionName "0.2-alpha"' in s and 'versionCode 2' in s
+          assert 'versionName "0.5-alpha"' in s and 'versionCode 5' in s
           s = s.replace('APP_PLATFORM=android-19', 'APP_PLATFORM=android-24')
           s = s.replace("abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'", "abiFilters 'arm64-v8a'")
           assert 'com.pblrdg.fe4enhanced' in s and 'ndkVersion' in s
@@ -110,7 +110,7 @@ jobs:
           printf '%s' "$FE4_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           apksigner="$ANDROID_HOME/build-tools/34.0.0/apksigner"
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
-          output="$GITHUB_WORKSPACE/apk-output/FE4-Enhanced-0.2-alpha-arm64.apk"
+          output="$GITHUB_WORKSPACE/apk-output/FE4-Enhanced-0.5-alpha-arm64.apk"
           "$apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias fe4enhanced \
             --ks-pass env:FE4_KEYSTORE_PASSWORD --key-pass env:FE4_KEYSTORE_PASSWORD \
             --out "$output" app/build/outputs/apk/debug/app-debug.apk
@@ -124,6 +124,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: FE4-Enhanced-0.2-alpha-APK
+          name: FE4-Enhanced-0.5-alpha-APK
           path: apk-output/*.apk
           if-no-files-found: error
