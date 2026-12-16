@@ -1,0 +1,99 @@
+name: FE4 Android APK
+
+on:
+  push:
+    branches: [android-port]
+    paths:
+      - 'port/src/**'
+      - '.github/workflows/android-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout FE4
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK components
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-34' 'build-tools;34.0.0' 'ndk;27.3.13750724'
+
+      - name: Get SDL2 Android template
+        run: |
+          git clone --depth 1 --branch release-2.32.10 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/SDL2"
+          cp -a "$RUNNER_TEMP/SDL2/android-project" "$RUNNER_TEMP/fe4-android"
+          ln -s "$RUNNER_TEMP/SDL2" "$RUNNER_TEMP/fe4-android/app/jni/SDL"
+          cp -a port/src "$RUNNER_TEMP/fe4-android/app/jni/src/fe4"
+          cp -a port/third_party "$RUNNER_TEMP/fe4-android/app/jni/src/third_party"
+          mkdir -p "$RUNNER_TEMP/fe4-android/app/src/main/assets/licenses"
+          cp LICENSE "$RUNNER_TEMP/fe4-android/app/src/main/assets/licenses/FE4.txt"
+          cp port/src/snes/LICENSE-LakeSnes.txt "$RUNNER_TEMP/fe4-android/app/src/main/assets/licenses/LakeSnes.txt"
+          cp "$RUNNER_TEMP/SDL2/LICENSE.txt" "$RUNNER_TEMP/fe4-android/app/src/main/assets/licenses/SDL2.txt"
+
+      - name: Configure native library and application
+        working-directory: ${{ runner.temp }}/fe4-android
+        run: |
+          cat > app/jni/src/Android.mk <<'MAKEFILE'
+          LOCAL_PATH := $(call my-dir)
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := main
+          LOCAL_C_INCLUDES := $(LOCAL_PATH)/../SDL/include $(LOCAL_PATH)/fe4 $(LOCAL_PATH)/fe4/snes
+          LOCAL_SRC_FILES := fe4/android_main.c fe4/sha1.c fe4/fe4wide.c fe4/music.c \
+            fe4/snes/spc.c fe4/snes/dsp.c fe4/snes/apu.c fe4/snes/cpu.c \
+            fe4/snes/dma.c fe4/snes/ppu.c fe4/snes/cart.c fe4/snes/cx4.c \
+            fe4/snes/input.c fe4/snes/statehandler.c fe4/snes/snes.c fe4/snes/snes_other.c
+          LOCAL_CFLAGS := -O2 -Wno-format
+          LOCAL_SHARED_LIBRARIES := SDL2
+          LOCAL_LDLIBS := -lm -llog -landroid
+          include $(BUILD_SHARED_LIBRARY)
+          MAKEFILE
+          printf 'APP_ABI := arm64-v8a\nAPP_PLATFORM := android-24\n' > app/jni/Application.mk
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('app/build.gradle')
+          s = p.read_text()
+          s = s.replace('compileSdkVersion 34', 'compileSdkVersion 34\n    ndkVersion "27.3.13750724"')
+          s = s.replace('minSdkVersion 19', 'applicationId "com.pblrdg.fe4enhanced"\n        minSdkVersion 24')
+          s = s.replace('versionName "1.0"', 'versionName "0.1-alpha"')
+          s = s.replace('APP_PLATFORM=android-19', 'APP_PLATFORM=android-24')
+          s = s.replace("abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'", "abiFilters 'arm64-v8a'")
+          assert 'com.pblrdg.fe4enhanced' in s and 'ndkVersion' in s
+          p.write_text(s)
+          p = Path('app/src/main/AndroidManifest.xml')
+          s = p.read_text().replace('android:name="SDLActivity"', 'android:name="org.libsdl.app.SDLActivity"\n            android:screenOrientation="landscape"')
+          s = s.replace('android:allowBackup="true"', 'android:allowBackup="false"')
+          p.write_text(s)
+          import xml.etree.ElementTree as ET
+          p = Path('app/src/main/res/values/strings.xml')
+          tree = ET.parse(p)
+          for node in tree.getroot().findall('string'):
+              if node.get('name') == 'app_name':
+                  node.text = 'FE4 Enhanced Edition'
+          tree.write(p, encoding='utf-8', xml_declaration=True)
+          PY
+
+      - name: Build debug APK
+        working-directory: ${{ runner.temp }}/fe4-android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleDebug
+          mkdir -p "$GITHUB_WORKSPACE/apk-output"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/apk-output/FE4-Enhanced-0.1-alpha-arm64.apk"
+          unzip -l "$GITHUB_WORKSPACE/apk-output/FE4-Enhanced-0.1-alpha-arm64.apk" | grep 'lib/arm64-v8a/'
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FE4-Enhanced-0.1-alpha-APK
+          path: apk-output/*.apk
+          if-no-files-found: error
