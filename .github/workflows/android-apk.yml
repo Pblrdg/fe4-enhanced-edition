@@ -1,4 +1,4 @@
-# Build FE4 Enhanced Edition v0.8-alpha
+# Build FE4 Enhanced Edition v0.9-alpha
 name: FE4 Android APK
 
 on:
@@ -38,8 +38,14 @@ jobs:
           cp -a "$RUNNER_TEMP/SDL2/android-project" "$RUNNER_TEMP/fe4-android"
           ln -s "$RUNNER_TEMP/SDL2" "$RUNNER_TEMP/fe4-android/app/jni/SDL"
           cp -a port/src "$RUNNER_TEMP/fe4-android/app/jni/src/fe4"
+          git clone --depth 1 --branch v11.6.0 https://github.com/RetroAchievements/rcheevos.git "$RUNNER_TEMP/rcheevos"
+          mkdir -p "$RUNNER_TEMP/fe4-android/app/jni/src/rcheevos"
+          cp -a "$RUNNER_TEMP/rcheevos/include" "$RUNNER_TEMP/rcheevos/src" "$RUNNER_TEMP/fe4-android/app/jni/src/rcheevos/"
+          mkdir -p "$RUNNER_TEMP/fe4-android/app/src/main/java/org/libsdl/app"
+          cp port/src/RaTransport.java "$RUNNER_TEMP/fe4-android/app/src/main/java/org/libsdl/app/"
           cp -a port/third_party "$RUNNER_TEMP/fe4-android/app/jni/src/third_party"
           mkdir -p "$RUNNER_TEMP/fe4-android/app/src/main/assets/licenses"
+          cp "$RUNNER_TEMP/rcheevos/LICENSE" "$RUNNER_TEMP/fe4-android/app/src/main/assets/licenses/rcheevos.txt"
           cp LICENSE "$RUNNER_TEMP/fe4-android/app/src/main/assets/licenses/FE4.txt"
           cp port/src/snes/LICENSE-LakeSnes.txt "$RUNNER_TEMP/fe4-android/app/src/main/assets/licenses/LakeSnes.txt"
           cp "$RUNNER_TEMP/SDL2/LICENSE.txt" "$RUNNER_TEMP/fe4-android/app/src/main/assets/licenses/SDL2.txt"
@@ -51,12 +57,22 @@ jobs:
           LOCAL_PATH := $(call my-dir)
           include $(CLEAR_VARS)
           LOCAL_MODULE := main
-          LOCAL_C_INCLUDES := $(LOCAL_PATH)/../SDL/include $(LOCAL_PATH)/fe4 $(LOCAL_PATH)/fe4/snes
+          LOCAL_C_INCLUDES := $(LOCAL_PATH)/../SDL/include $(LOCAL_PATH)/fe4 $(LOCAL_PATH)/fe4/snes $(LOCAL_PATH)/rcheevos/include
           LOCAL_SRC_FILES := fe4/android_main.c fe4/sha1.c fe4/fe4wide.c fe4/music.c fe4/cheats.c \
             fe4/snes/spc.c fe4/snes/dsp.c fe4/snes/apu.c fe4/snes/cpu.c \
             fe4/snes/dma.c fe4/snes/ppu.c fe4/snes/cart.c fe4/snes/cx4.c \
             fe4/snes/input.c fe4/snes/statehandler.c fe4/snes/snes.c fe4/snes/snes_other.c
-          LOCAL_CFLAGS := -O2 -Wno-format
+          LOCAL_SRC_FILES += fe4/ra_bridge.c \
+            rcheevos/src/rc_client.c rcheevos/src/rc_compat.c rcheevos/src/rc_util.c rcheevos/src/rc_version.c \
+            rcheevos/src/rapi/rc_api_common.c rcheevos/src/rapi/rc_api_user.c rcheevos/src/rapi/rc_api_runtime.c \
+            rcheevos/src/rapi/rc_api_info.c rcheevos/src/rapi/rc_api_editor.c \
+            rcheevos/src/rcheevos/alloc.c rcheevos/src/rcheevos/condition.c rcheevos/src/rcheevos/condset.c \
+            rcheevos/src/rcheevos/consoleinfo.c rcheevos/src/rcheevos/format.c rcheevos/src/rcheevos/lboard.c \
+            rcheevos/src/rcheevos/memref.c rcheevos/src/rcheevos/operand.c rcheevos/src/rcheevos/rc_validate.c \
+            rcheevos/src/rcheevos/richpresence.c rcheevos/src/rcheevos/runtime.c rcheevos/src/rcheevos/runtime_progress.c \
+            rcheevos/src/rcheevos/trigger.c rcheevos/src/rcheevos/value.c \
+            rcheevos/src/rhash/aes.c rcheevos/src/rhash/cdreader.c rcheevos/src/rhash/hash.c rcheevos/src/rhash/md5.c
+          LOCAL_CFLAGS := -O2 -Wno-format -DFE4_ENABLE_RA -DRC_CLIENT_SUPPORTS_HASH -DRC_DISABLE_LUA
           LOCAL_SHARED_LIBRARIES := SDL2
           LOCAL_LDLIBS := -lm -llog -landroid
           include $(BUILD_SHARED_LIBRARY)
@@ -68,11 +84,11 @@ jobs:
           s = p.read_text()
           s = s.replace('compileSdkVersion 34', 'compileSdkVersion 34\n    ndkVersion "27.3.13750724"')
           s = s.replace('minSdkVersion 19', 'applicationId "com.pblrdg.fe4enhanced"\n        minSdkVersion 24')
-          s = s.replace('versionName "1.0"', 'versionName "0.8-alpha"')
+          s = s.replace('versionName "1.0"', 'versionName "0.9-alpha"')
           import re
-          s, version_code_changes = re.subn(r'(?m)^([ \t]*versionCode[ \t]+)\d+[ \t]*$', r'\g<1>8', s, count=1)
+          s, version_code_changes = re.subn(r'(?m)^([ \t]*versionCode[ \t]+)\d+[ \t]*$', r'\g<1>9', s, count=1)
           assert version_code_changes == 1
-          assert 'versionName "0.8-alpha"' in s and 'versionCode 8' in s
+          assert 'versionName "0.9-alpha"' in s and 'versionCode 9' in s
           s = s.replace('APP_PLATFORM=android-19', 'APP_PLATFORM=android-24')
           s = s.replace("abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'", "abiFilters 'arm64-v8a'")
           assert 'com.pblrdg.fe4enhanced' in s and 'ndkVersion' in s
@@ -82,6 +98,14 @@ jobs:
           s = s.replace('android:allowBackup="true"', 'android:allowBackup="false"')
           p.write_text(s)
           import xml.etree.ElementTree as ET
+          ns = 'http://schemas.android.com/apk/res/android'
+          ET.register_namespace('android', ns)
+          manifest = ET.parse(p)
+          root = manifest.getroot()
+          if not any(x.get('{'+ns+'}name') == 'android.permission.INTERNET' for x in root.findall('uses-permission')):
+              ET.SubElement(root, 'uses-permission', {'{'+ns+'}name': 'android.permission.INTERNET'})
+          root.find('application').set('{'+ns+'}usesCleartextTraffic', 'false')
+          manifest.write(p, encoding='utf-8', xml_declaration=True)
           p = Path('app/src/main/res/values/strings.xml')
           tree = ET.parse(p)
           for node in tree.getroot().findall('string'):
@@ -111,7 +135,7 @@ jobs:
           printf '%s' "$FE4_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           apksigner="$ANDROID_HOME/build-tools/34.0.0/apksigner"
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
-          output="$GITHUB_WORKSPACE/apk-output/FE4-Enhanced-0.8-alpha-arm64.apk"
+          output="$GITHUB_WORKSPACE/apk-output/FE4-Enhanced-0.9-alpha-arm64.apk"
           "$apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias fe4enhanced \
             --ks-pass env:FE4_KEYSTORE_PASSWORD --key-pass env:FE4_KEYSTORE_PASSWORD \
             --out "$output" app/build/outputs/apk/debug/app-debug.apk
@@ -125,6 +149,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: FE4-Enhanced-0.8-alpha-APK
+          name: FE4-Enhanced-0.9-alpha-APK
           path: apk-output/*.apk
           if-no-files-found: error
