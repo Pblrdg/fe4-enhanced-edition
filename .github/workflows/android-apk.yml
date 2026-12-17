@@ -112,7 +112,15 @@ jobs:
           root.find('application').set('{'+ns+'}usesCleartextTraffic', 'false')
           if Path('app/src/main/res/mipmap-nodpi/fe4_launcher.webp').is_file():
               app = root.find('application')
-              icon = '@mipmap/fe4_launcher'
+              # Enlarge the rendered symbol by 30%, without changing the supplied WebP.
+              enlarged = Path('app/src/main/res/drawable/fe4_launcher_large.xml')
+              enlarged.parent.mkdir(parents=True, exist_ok=True)
+              inset = ET.Element('inset', {
+                  '{'+ns+'}drawable': '@mipmap/fe4_launcher',
+                  '{'+ns+'}inset': '-15%',
+              })
+              ET.ElementTree(inset).write(enlarged, encoding='utf-8', xml_declaration=True)
+              icon = '@drawable/fe4_launcher_large'
               for attr in ('icon', 'roundIcon'):
                   app.set('{'+ns+'}'+attr, icon)
               for component in app.findall('activity') + app.findall('activity-alias'):
