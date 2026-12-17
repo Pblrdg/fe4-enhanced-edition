@@ -1,4 +1,4 @@
-# Build FE4 Enhanced Edition v0.9.3-alpha
+# Build FE4 Enhanced Edition v0.9.4-alpha
 name: FE4 Android APK
 
 on:
@@ -42,7 +42,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/fe4-android/app/jni/src/rcheevos"
           cp -a "$RUNNER_TEMP/rcheevos/include" "$RUNNER_TEMP/rcheevos/src" "$RUNNER_TEMP/fe4-android/app/jni/src/rcheevos/"
           mkdir -p "$RUNNER_TEMP/fe4-android/app/src/main/java/org/libsdl/app"
-          cp port/src/RaTransport.java "$RUNNER_TEMP/fe4-android/app/src/main/java/org/libsdl/app/"
+          cp port/src/RaTransport.java port/src/FE4Activity.java "$RUNNER_TEMP/fe4-android/app/src/main/java/org/libsdl/app/"
           # Optional project-owned or licensed launcher image. Preserve bytes.
           if [[ -f port/src/launcher.webp ]]; then
             mkdir -p "$RUNNER_TEMP/fe4-android/app/src/main/res/mipmap-nodpi"
@@ -89,17 +89,17 @@ jobs:
           s = p.read_text()
           s = s.replace('compileSdkVersion 34', 'compileSdkVersion 34\n    ndkVersion "27.3.13750724"')
           s = s.replace('minSdkVersion 19', 'applicationId "com.pblrdg.fe4enhanced"\n        minSdkVersion 24')
-          s = s.replace('versionName "1.0"', 'versionName "0.9.3-alpha"')
+          s = s.replace('versionName "1.0"', 'versionName "0.9.4-alpha"')
           import re
-          s, version_code_changes = re.subn(r'(?m)^([ \t]*versionCode[ \t]+)\d+[ \t]*$', r'\g<1>12', s, count=1)
+          s, version_code_changes = re.subn(r'(?m)^([ \t]*versionCode[ \t]+)\d+[ \t]*$', r'\g<1>14', s, count=1)
           assert version_code_changes == 1
-          assert 'versionName "0.9.3-alpha"' in s and 'versionCode 12' in s
+          assert 'versionName "0.9.4-alpha"' in s and 'versionCode 14' in s
           s = s.replace('APP_PLATFORM=android-19', 'APP_PLATFORM=android-24')
           s = s.replace("abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'", "abiFilters 'arm64-v8a'")
           assert 'com.pblrdg.fe4enhanced' in s and 'ndkVersion' in s
           p.write_text(s)
           p = Path('app/src/main/AndroidManifest.xml')
-          s = p.read_text().replace('android:name="SDLActivity"', 'android:name="org.libsdl.app.SDLActivity"\n            android:screenOrientation="landscape"')
+          s = p.read_text().replace('android:name="SDLActivity"', 'android:name="org.libsdl.app.FE4Activity"\n            android:screenOrientation="landscape"')
           s = s.replace('android:allowBackup="true"', 'android:allowBackup="false"')
           p.write_text(s)
           import xml.etree.ElementTree as ET
@@ -109,15 +109,17 @@ jobs:
           root = manifest.getroot()
           if not any(x.get('{'+ns+'}name') == 'android.permission.INTERNET' for x in root.findall('uses-permission')):
               ET.SubElement(root, 'uses-permission', {'{'+ns+'}name': 'android.permission.INTERNET'})
+          if not any(x.get('{'+ns+'}name') == 'android.permission.VIBRATE' for x in root.findall('uses-permission')):
+              ET.SubElement(root, 'uses-permission', {'{'+ns+'}name': 'android.permission.VIBRATE'})
           root.find('application').set('{'+ns+'}usesCleartextTraffic', 'false')
           if Path('app/src/main/res/mipmap-nodpi/fe4_launcher.webp').is_file():
               app = root.find('application')
-              # Enlarge the rendered symbol by 30%, without changing the supplied WebP.
+              # Maintain visible launcher size for the full-frame replacement WebP.
               enlarged = Path('app/src/main/res/drawable/fe4_launcher_large.xml')
               enlarged.parent.mkdir(parents=True, exist_ok=True)
               inset = ET.Element('inset', {
                   '{'+ns+'}drawable': '@mipmap/fe4_launcher',
-                  '{'+ns+'}inset': '-15%',
+                  '{'+ns+'}inset': '5%',
               })
               ET.ElementTree(inset).write(enlarged, encoding='utf-8', xml_declaration=True)
               icon = '@drawable/fe4_launcher_large'
@@ -127,6 +129,15 @@ jobs:
                   # Explicit component-level icons would override the application icon.
                   if component.get('{'+ns+'}icon') is not None:
                       component.set('{'+ns+'}icon', icon)
+          app = root.find('application')
+          # Keep the previous explicit ADB component working after subclassing SDLActivity.
+          activities = app.findall('activity')
+          assert any(a.get('{'+ns+'}name') == 'org.libsdl.app.FE4Activity' for a in activities)
+          ET.SubElement(app, 'activity-alias', {
+              '{'+ns+'}name': 'org.libsdl.app.SDLActivity',
+              '{'+ns+'}targetActivity': 'org.libsdl.app.FE4Activity',
+              '{'+ns+'}exported': 'true',
+          })
           manifest.write(p, encoding='utf-8', xml_declaration=True)
           p = Path('app/src/main/res/values/strings.xml')
           tree = ET.parse(p)
@@ -157,7 +168,7 @@ jobs:
           printf '%s' "$FE4_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           apksigner="$ANDROID_HOME/build-tools/34.0.0/apksigner"
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
-          output="$GITHUB_WORKSPACE/apk-output/FE4-Enhanced-0.9.3-alpha-arm64.apk"
+          output="$GITHUB_WORKSPACE/apk-output/FE4-Enhanced-0.9.4-alpha-arm64.apk"
           "$apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias fe4enhanced \
             --ks-pass env:FE4_KEYSTORE_PASSWORD --key-pass env:FE4_KEYSTORE_PASSWORD \
             --out "$output" app/build/outputs/apk/debug/app-debug.apk
@@ -171,6 +182,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: FE4-Enhanced-0.9.3-alpha-APK
+          name: FE4-Enhanced-0.9.4-alpha-APK
           path: apk-output/*.apk
           if-no-files-found: error
