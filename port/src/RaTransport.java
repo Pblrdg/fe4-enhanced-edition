@@ -4,6 +4,17 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.text.InputType;
 import android.widget.EditText;
+import android.widget.CheckBox;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import java.security.KeyStore;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
 import android.widget.LinearLayout;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -17,8 +28,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.HttpsURLConnection;
 
-/** Android HTTPS transport for the optional rcheevos client. No passwords or tokens
- * are written to disk, logged, or included in the APK. No custom trust manager. */
+/** Android HTTPS transport for the optional rcheevos client. Passwords are never persisted; an optional token is encrypted with Android Keystore. No custom trust manager. */
 public final class RaTransport {
     private static final ExecutorService workers = Executors.newFixedThreadPool(2);
     private static final ConcurrentHashMap<Integer, byte[]> completed = new ConcurrentHashMap<>();
@@ -91,6 +101,55 @@ public final class RaTransport {
     }
     public static byte[] poll(int id) { return completed.remove(id); }
 
+    private static final String PREF="fe4_ra_session", ALIAS="fe4_ra_token_v1";
+    private static SecretKey sessionKey(boolean create) throws Exception{
+        KeyStore ks=KeyStore.getInstance("AndroidKeyStore");ks.load(null);
+        if(ks.containsAlias(ALIAS))return (SecretKey)ks.getKey(ALIAS,null);
+        if(!create)return null;
+        KeyGenerator gen=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");
+        gen.init(new KeyGenParameterSpec.Builder(ALIAS,KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256).build());
+        return gen.generateKey();
+    }
+    public static synchronized void forgetSession(Activity activity){
+        try{
+            activity.getSharedPreferences(PREF,Context.MODE_PRIVATE).edit().clear().commit();
+            KeyStore ks=KeyStore.getInstance("AndroidKeyStore");ks.load(null);ks.deleteEntry(ALIAS);
+        }catch(Exception ignored){}
+    }
+    public static synchronized void storeSession(Activity activity,String user,String token){
+        byte[] plain=null;
+        try{
+            if(user.isEmpty()||token.isEmpty()||user.indexOf('\n')>=0||token.indexOf('\n')>=0)return;
+            plain=(user+"\n"+token).getBytes(StandardCharsets.UTF_8);
+            if(plain.length>1150)return;
+            Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE,sessionKey(true));
+            byte[] ciphertext=cipher.doFinal(plain);
+            activity.getSharedPreferences(PREF,Context.MODE_PRIVATE).edit()
+                .putString("iv",Base64.encodeToString(cipher.getIV(),Base64.NO_WRAP))
+                .putString("token",Base64.encodeToString(ciphertext,Base64.NO_WRAP)).commit();
+        }catch(Exception ignored){forgetSession(activity);}
+        finally{if(plain!=null)Arrays.fill(plain,(byte)0);}
+    }
+    private static synchronized byte[][] savedSession(Activity activity){
+        byte[] plain=null;
+        try{
+            SharedPreferences p=activity.getSharedPreferences(PREF,Context.MODE_PRIVATE);
+            String entry=p.getString("token",null),iv=p.getString("iv",null);
+            if(entry==null||iv==null)return null;
+            if(entry.length()>2048||iv.length()>64)throw new IllegalStateException();
+            SecretKey key=sessionKey(false);if(key==null)throw new IllegalStateException();
+            Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE,key,new GCMParameterSpec(128,Base64.decode(iv,Base64.NO_WRAP)));
+            plain=cipher.doFinal(Base64.decode(entry,Base64.NO_WRAP));
+            int cut=0;while(cut<plain.length&&plain[cut]!='\n')cut++;
+            if(cut<=0||cut>=128||plain.length-cut-1<=0||plain.length-cut-1>=1024)throw new IllegalStateException();
+            return new byte[][]{Arrays.copyOfRange(plain,0,cut),Arrays.copyOfRange(plain,cut+1,plain.length),new byte[]{3}};
+        }catch(Exception ignored){forgetSession(activity);return null;}
+        finally{if(plain!=null)Arrays.fill(plain,(byte)0);}
+    }
     private static byte[][] credentials;
     private static AlertDialog dialog; // touched only on Android UI thread
     private static volatile Activity loginActivity;
@@ -109,6 +168,8 @@ public final class RaTransport {
     public static void requestLogin(Activity activity) {
         final int epoch = loginGeneration.incrementAndGet();
         clearCredentials(); loginActivity = activity;
+        byte[][] saved=savedSession(activity);
+        if(saved!=null){finishLogin(epoch,saved);return;}
         activity.runOnUiThread(() -> {
             if (loginGeneration.get() != epoch) return;
             if (activity.isFinishing()) { finishLogin(epoch, new byte[0][]); return; }
@@ -129,10 +190,12 @@ public final class RaTransport {
                     user.setImportantForAutofill(android.view.View.IMPORTANT_FOR_AUTOFILL_NO);
                     pass.setImportantForAutofill(android.view.View.IMPORTANT_FOR_AUTOFILL_NO);
                 }
-                layout.addView(user); layout.addView(pass);
+                CheckBox remember=new CheckBox(activity);
+                remember.setText("Remember login securely");remember.setChecked(false);
+                layout.addView(user); layout.addView(pass);layout.addView(remember);
                 dialog = new AlertDialog.Builder(activity)
                     .setTitle("RetroAchievements - Casual")
-                    .setMessage("Sign in to retroachievements.org. Your password is not saved.")
+                    .setMessage("Sign in to retroachievements.org. Your password is not saved. Remember login stores only an encrypted session token.")
                     .setView(layout)
                     .setPositiveButton("Sign in", (d, which) -> {
                         byte[] u = user.getText().toString().trim().getBytes(StandardCharsets.UTF_8);
@@ -140,7 +203,7 @@ public final class RaTransport {
                         pass.getText().clear(); user.getText().clear();
                         if (u.length == 0 || p.length == 0 || u.length >= 128 || p.length >= 1024) {
                             Arrays.fill(p, (byte)0); finishLogin(epoch, new byte[0][]);
-                        } else finishLogin(epoch, new byte[][] {u, p});
+                        } else finishLogin(epoch, new byte[][] {u, p, new byte[]{(byte)(remember.isChecked()?2:1)}});
                     })
                     .setNegativeButton("Cancel", (d, which) -> {
                         pass.getText().clear(); finishLogin(epoch, new byte[0][]);
