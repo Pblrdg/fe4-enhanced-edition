@@ -119,7 +119,7 @@ jobs:
               enlarged.parent.mkdir(parents=True, exist_ok=True)
               inset = ET.Element('inset', {
                   '{'+ns+'}drawable': '@mipmap/fe4_launcher',
-                  '{'+ns+'}inset': '5%',
+                  '{'+ns+'}inset': '0%',
               })
               ET.ElementTree(inset).write(enlarged, encoding='utf-8', xml_declaration=True)
               icon = '@drawable/fe4_launcher_large'
