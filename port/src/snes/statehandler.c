@@ -104,7 +104,7 @@ void sh_handleWords(StateHandler* sh, ...) {
       for(int i = 0; i < 16; i += 8) sh_writeByte(sh, (val >> i) & 0xff);
     } else {
       uint16_t val = 0;
-      for(int i = 0; i < 16; i += 8) val |= sh_readByte(sh) << i;
+      for(int i = 0; i < 16; i += 8) val |= (uint32_t)sh_readByte(sh) << i;
       *v = val;
     }
   }
@@ -122,7 +122,7 @@ void sh_handleWordsS(StateHandler* sh, ...) {
       for(int i = 0; i < 16; i += 8) sh_writeByte(sh, (val >> i) & 0xff);
     } else {
       uint16_t val = 0;
-      for(int i = 0; i < 16; i += 8) val |= sh_readByte(sh) << i;
+      for(int i = 0; i < 16; i += 8) val |= (uint32_t)sh_readByte(sh) << i;
       *v = (int16_t) val;
     }
   }
@@ -140,7 +140,7 @@ void sh_handleInts(StateHandler* sh, ...) {
       for(int i = 0; i < 32; i += 8) sh_writeByte(sh, (val >> i) & 0xff);
     } else {
       uint32_t val = 0;
-      for(int i = 0; i < 32; i += 8) val |= sh_readByte(sh) << i;
+      for(int i = 0; i < 32; i += 8) val |= (uint32_t)sh_readByte(sh) << i;
       *v = val;
     }
   }
@@ -158,7 +158,7 @@ void sh_handleIntsS(StateHandler* sh, ...) {
       for(int i = 0; i < 32; i += 8) sh_writeByte(sh, (val >> i) & 0xff);
     } else {
       uint32_t val = 0;
-      for(int i = 0; i < 32; i += 8) val |= sh_readByte(sh) << i;
+      for(int i = 0; i < 32; i += 8) val |= (uint32_t)sh_readByte(sh) << i;
       *v = (int32_t) val;
     }
   }
@@ -196,7 +196,7 @@ void sh_handleFloats(StateHandler* sh, ...) {
       for(int i = 0; i < 32; i += 8) sh_writeByte(sh, (val >> i) & 0xff);
     } else {
       uint32_t val = 0;
-      for(int i = 0; i < 32; i += 8) val |= sh_readByte(sh) << i;
+      for(int i = 0; i < 32; i += 8) val |= (uint32_t)sh_readByte(sh) << i;
       uint8_t valData[4] = {};
       *((uint32_t*) valData) = val;
       *v = *((float*) valData);
