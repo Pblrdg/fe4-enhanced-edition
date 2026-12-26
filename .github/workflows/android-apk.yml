@@ -1,4 +1,4 @@
-# Build FE4 Enhanced Edition v0.9.4-alpha
+# Build FE4 Enhanced Edition v0.9.7-alpha
 name: FE4 Android APK
 
 on:
@@ -89,14 +89,28 @@ jobs:
           s = p.read_text()
           s = s.replace('compileSdkVersion 34', 'compileSdkVersion 34\n    ndkVersion "27.3.13750724"')
           s = s.replace('minSdkVersion 19', 'applicationId "com.pblrdg.fe4enhanced"\n        minSdkVersion 24')
-          s = s.replace('versionName "1.0"', 'versionName "0.9.4-alpha"')
+          s = s.replace('versionName "1.0"', 'versionName "0.9.7-alpha"')
           import re
-          s, version_code_changes = re.subn(r'(?m)^([ \t]*versionCode[ \t]+)\d+[ \t]*$', r'\g<1>15', s, count=1)
+          s, version_code_changes = re.subn(r'(?m)^([ \t]*versionCode[ \t]+)\d+[ \t]*$', r'\g<1>18', s, count=1)
           assert version_code_changes == 1
-          assert 'versionName "0.9.4-alpha"' in s and 'versionCode 15' in s
+          assert 'versionName "0.9.7-alpha"' in s and 'versionCode 18' in s
           s = s.replace('APP_PLATFORM=android-19', 'APP_PLATFORM=android-24')
           s = s.replace("abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'", "abiFilters 'arm64-v8a'")
           assert 'com.pblrdg.fe4enhanced' in s and 'ndkVersion' in s
+          # JNI looks up Java class/method names. Keep release code unobfuscated.
+          s += """
+          android {
+              buildTypes {
+                  release {
+                      debuggable false
+                      jniDebuggable false
+                      minifyEnabled false
+                      shrinkResources false
+                      signingConfig = null
+                  }
+              }
+          }
+          """
           p.write_text(s)
           p = Path('app/src/main/AndroidManifest.xml')
           s = p.read_text().replace('android:name="SDLActivity"', 'android:name="org.libsdl.app.FE4Activity"\n            android:screenOrientation="landscape"')
@@ -112,6 +126,8 @@ jobs:
           if not any(x.get('{'+ns+'}name') == 'android.permission.VIBRATE' for x in root.findall('uses-permission')):
               ET.SubElement(root, 'uses-permission', {'{'+ns+'}name': 'android.permission.VIBRATE'})
           root.find('application').set('{'+ns+'}usesCleartextTraffic', 'false')
+          root.find('application').set('{'+ns+'}allowBackup', 'false')
+          root.find('application').set('{'+ns+'}debuggable', 'false')
           if Path('app/src/main/res/mipmap-nodpi/fe4_launcher.webp').is_file():
               app = root.find('application')
               # A real adaptive icon avoids the white legacy-icon wrapper.
@@ -166,11 +182,11 @@ jobs:
           tree.write(p, encoding='utf-8', xml_declaration=True)
           PY
 
-      - name: Build debug APK
+      - name: Build release APK
         working-directory: ${{ runner.temp }}/fe4-android
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon :app:assembleDebug
+          ./gradlew --no-daemon :app:assembleRelease
 
       - name: Sign APK with permanent FE4 key
         working-directory: ${{ runner.temp }}/fe4-android
@@ -187,20 +203,48 @@ jobs:
           printf '%s' "$FE4_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           apksigner="$ANDROID_HOME/build-tools/34.0.0/apksigner"
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
-          output="$GITHUB_WORKSPACE/apk-output/FE4-Enhanced-0.9.4-alpha-arm64.apk"
-          "$apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias fe4enhanced \
-            --ks-pass env:FE4_KEYSTORE_PASSWORD --key-pass env:FE4_KEYSTORE_PASSWORD \
-            --out "$output" app/build/outputs/apk/debug/app-debug.apk
-          "$apksigner" verify --verbose --print-certs "$output"
+          output="$GITHUB_WORKSPACE/apk-output/FE4-Enhanced-0.9.7-alpha-arm64.apk"
+          # Refuse signing with a different certificate from the tested installed APK.
           expected="$(keytool -exportcert -keystore "$keystore" -storetype PKCS12 \
             -alias fe4enhanced -storepass:env FE4_KEYSTORE_PASSWORD | sha256sum | cut -d' ' -f1)"
+          test "$expected" = "0a951e7f1804feac543f2f88a3fff65d9a08075a11904cc4d4dec10ef7e3bf7a"
+          # AGP normally emits app-release-unsigned.apk; reject missing/ambiguous output.
+          mapfile -t apks < <(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | sort)
+          test "${#apks[@]}" -eq 1
+          "$ANDROID_HOME/build-tools/34.0.0/zipalign" -c -p 4 "${apks[0]}"
+          "$apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias fe4enhanced \
+            --ks-pass env:FE4_KEYSTORE_PASSWORD --key-pass env:FE4_KEYSTORE_PASSWORD \
+            --out "$output" "${apks[0]}"
+          "$apksigner" verify --verbose --print-certs "$output"
           actual="$("$apksigner" verify --print-certs "$output" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
           test "$expected" = "$actual"
           unzip -l "$output" | grep 'lib/arm64-v8a/'
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$output" > "$RUNNER_TEMP/fe4-badging.txt"
+          python3 - "$output" "$RUNNER_TEMP/fe4-badging.txt" <<'PY'
+          from pathlib import Path
+          import sys, zipfile
+          info = Path(sys.argv[2]).read_text()
+          assert "package: name='com.pblrdg.fe4enhanced'" in info
+          assert "versionCode='18'" in info and "versionName='0.9.7-alpha'" in info
+          assert "application-debuggable" not in info, "Release APK is unexpectedly debuggable"
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert z.testzip() is None
+              names = z.namelist()
+              assert 'lib/arm64-v8a/libmain.so' in names
+              assert not any(n.startswith('lib/') and not n.startswith('lib/arm64-v8a/') for n in names)
+              main = z.read('lib/arm64-v8a/libmain.so')
+              for item in (b'FE4 Enhanced Edition - 0.9.7 alpha', b'VIDEO SYNC', b'VSYNC1 ON',
+                           b'SDL_RenderSetVSync', b'fe4RomDocument', b'HARDCORE AWAITING RA APPROVAL'):
+                  assert item in main, item
+              dex = b''.join(z.read(n) for n in names if n.startswith('classes') and n.endswith('.dex'))
+              assert b'FE4EnhancedAndroid/0.9.0 (Android) rcheevos/11.6.0' in dex
+              assert b'fe4RomDocument' in dex
+          print('Release APK: correct version, package, ARM64, VSync, ROM picker, registered UA and non-debuggable manifest.')
+          PY
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: FE4-Enhanced-0.9.4-alpha-APK
+          name: FE4-Enhanced-0.9.7-alpha-APK
           path: apk-output/*.apk
           if-no-files-found: error
