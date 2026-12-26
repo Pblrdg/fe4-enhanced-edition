@@ -757,17 +757,48 @@ static void ppu_evalSpritesWide(Ppu* ppu, int line) {
   }
 }
 
-// Keep the already composited native pixel at the inner seam when it belongs
-// to a non-extended UI layer, or when widening a color window would change it.
-// Ordinary terrain can still be repaired through the virtual tilemap.
-static bool ppu_keepNativeWidePixel(Ppu* ppu, int x, int y) {
+// In the virtual-map view only, the original near-full viewport window
+// hides streamed tiles in the first/last eight native columns. The wide
+// compositor already expands that window; retaining those masked native
+// pixels would leave a black strip *inside* the expanded map.
+static bool ppu_wideEdgeMaskChanged(Ppu* ppu, int layer, int x) {
+  if(ppu->wideLine.ignoreWindows ||
+     ppu->wideLine.layerMode[0] != PPU_WIDE_VIRTUAL ||
+     !ppu->wideTile || (x >= 8 && x < 248)) return false;
+  const WindowLayer* wl = &ppu->windowLayer[layer];
+  bool edge1 = wl->window1enabled &&
+    ppu->window1left <= 8 && ppu->window1right >= 247 &&
+    (x < ppu->window1left || x > ppu->window1right);
+  bool edge2 = wl->window2enabled &&
+    ppu->window2left <= 8 && ppu->window2right >= 247 &&
+    (x < ppu->window2left || x > ppu->window2right);
+  return (edge1 || edge2) &&
+    ppu->bg_window_state[layer] != ppu_getWindowStateWide(ppu, layer, x);
+}
+
+// Keep genuine native UI pixels and color-math overlays at the inner seams,
+// but allow the existing wide renderer to repair the map's black edge mask.
+// This never changes native pixels, window registers, tile data, or saves.
+static bool ppu_keepNativeWidePixel(Ppu* ppu, int x, int y, uint32_t nativePixel) {
   for(int i = 0; i < 6; i++) ppu->bg_window_state[i] = ppu_getWindowState(ppu, i, x);
   bool colorWindow = ppu->bg_window_state[5];
+  bool wideColorWindow = ppu_getWindowStateWide(ppu, 5, x);
+  bool black = (nativePixel & 0x00ffffffu) == 0;
+  if(black && ppu_wideEdgeMaskChanged(ppu, 5, x)) {
+    bool clipped = (ppu->clipMode == 1 && !colorWindow) ||
+                   (ppu->clipMode == 2 && colorWindow);
+    bool wideClipped = (ppu->clipMode == 1 && !wideColorWindow) ||
+                       (ppu->clipMode == 2 && wideColorWindow);
+    if(clipped && !wideClipped) return false;
+  }
   if(((ppu->clipMode == 1 || ppu->clipMode == 2) ||
       (ppu->preventMathMode == 1 || ppu->preventMathMode == 2)) &&
-      colorWindow != ppu_getWindowStateWide(ppu, 5, x)) return true;
+      colorWindow != wideColorWindow) return true;
   int r, g, b;
   int main = ppu_getPixel(ppu, x, y, false, &r, &g, &b);
+  if(black && main == 5 && ppu->layer[0].mainScreenEnabled &&
+     ppu->layer[0].mainScreenWindowed && ppu->bg_window_state[0] &&
+     ppu_wideEdgeMaskChanged(ppu, 0, x)) return false;
   if(main < 4 && ppu->wideLine.layerMode[main] == PPU_WIDE_HIDE) return true;
   bool mathEnabled = main < 6 && ppu->mathEnabled[main] && !(
     ppu->preventMathMode == 3 ||
@@ -811,8 +842,8 @@ static void ppu_runLineWide(Ppu* ppu, int line) {
   if(fix < 0) fix = 0;
   if(fix > 128) fix = 128;
   bool keep[256] = {false};
-  for(int x = 0; x < fix; x++) keep[x] = ppu_keepNativeWidePixel(ppu, x, line);
-  for(int x = 256 - fix; x < 256; x++) keep[x] = ppu_keepNativeWidePixel(ppu, x, line);
+  for(int x = 0; x < fix; x++) keep[x] = ppu_keepNativeWidePixel(ppu, x, line, row[E + x]);
+  for(int x = 256 - fix; x < 256; x++) keep[x] = ppu_keepNativeWidePixel(ppu, x, line, row[E + x]);
   // Native and virtual tile lookup share a cache; never mix the two passes.
   for(int i = 0; i < 4; i++) ppu->layerCache[i] = -1;
   for(int x = -E; x < fix; x++) if(x < 0 || !keep[x]) ppu_handlePixelWide(ppu, x, line);
