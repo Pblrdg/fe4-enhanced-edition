@@ -757,6 +757,39 @@ static void ppu_evalSpritesWide(Ppu* ppu, int line) {
   }
 }
 
+// Keep the already composited native pixel at the inner seam when it belongs
+// to a non-extended UI layer, or when widening a color window would change it.
+// Ordinary terrain can still be repaired through the virtual tilemap.
+static bool ppu_keepNativeWidePixel(Ppu* ppu, int x, int y) {
+  for(int i = 0; i < 6; i++) ppu->bg_window_state[i] = ppu_getWindowState(ppu, i, x);
+  bool colorWindow = ppu->bg_window_state[5];
+  if(((ppu->clipMode == 1 || ppu->clipMode == 2) ||
+      (ppu->preventMathMode == 1 || ppu->preventMathMode == 2)) &&
+      colorWindow != ppu_getWindowStateWide(ppu, 5, x)) return true;
+  int r, g, b;
+  int main = ppu_getPixel(ppu, x, y, false, &r, &g, &b);
+  if(main < 4 && ppu->wideLine.layerMode[main] == PPU_WIDE_HIDE) return true;
+  bool mathEnabled = main < 6 && ppu->mathEnabled[main] && !(
+    ppu->preventMathMode == 3 ||
+    (ppu->preventMathMode == 2 && colorWindow) ||
+    (ppu->preventMathMode == 1 && !colorWindow));
+  bool hires = ppu->pseudoHires || ppu->mode == 5 || ppu->mode == 6;
+  if((mathEnabled && ppu->addSubscreen) || hires) {
+    int sub = ppu_getPixel(ppu, x, y, true, &r, &g, &b);
+    if(sub < 4 && ppu->wideLine.layerMode[sub] == PPU_WIDE_HIDE) return true;
+  }
+  // A widened window must not introduce/remove pixels on UI-only layers.
+  for(int i = 0; i < 4; i++) {
+    if(ppu->wideLine.layerMode[i] != PPU_WIDE_HIDE) continue;
+    if((ppu->layer[i].mainScreenEnabled && ppu->layer[i].mainScreenWindowed) ||
+       (((mathEnabled && ppu->addSubscreen) || hires) &&
+        ppu->layer[i].subScreenEnabled && ppu->layer[i].subScreenWindowed)) {
+      if(ppu->bg_window_state[i] != ppu_getWindowStateWide(ppu, i, x)) return true;
+    }
+  }
+  return false;
+}
+
 static void ppu_runLineWide(Ppu* ppu, int line) {
   int E = ppu->wideExt, W = 256 + 2 * E;
   uint32_t* row = ppu->wideBuf + (line - 1) * W;
@@ -770,11 +803,24 @@ static void ppu_runLineWide(Ppu* ppu, int line) {
   }
   ppu_evalSpritesWide(ppu, line);
   int saveCache[4]; memcpy(saveCache, ppu->layerCache, sizeof saveCache);
+  uint16_t savePixel[4]; memcpy(savePixel, ppu->bg_pixel_buf, sizeof savePixel);
+  uint8_t savePriority[4]; memcpy(savePriority, ppu->bg_prio_buf, sizeof savePriority);
+  bool saveWindows[6]; memcpy(saveWindows, ppu->bg_window_state, sizeof saveWindows);
   for(int i = 0; i < 4; i++) ppu->layerCache[i] = -1;
   int fix = ppu->wideLine.innerFix;
-  for(int x = -E; x < fix; x++) ppu_handlePixelWide(ppu, x, line);
-  for(int x = 256 - fix; x < 256 + E; x++) ppu_handlePixelWide(ppu, x, line);
+  if(fix < 0) fix = 0;
+  if(fix > 128) fix = 128;
+  bool keep[256] = {false};
+  for(int x = 0; x < fix; x++) keep[x] = ppu_keepNativeWidePixel(ppu, x, line);
+  for(int x = 256 - fix; x < 256; x++) keep[x] = ppu_keepNativeWidePixel(ppu, x, line);
+  // Native and virtual tile lookup share a cache; never mix the two passes.
+  for(int i = 0; i < 4; i++) ppu->layerCache[i] = -1;
+  for(int x = -E; x < fix; x++) if(x < 0 || !keep[x]) ppu_handlePixelWide(ppu, x, line);
+  for(int x = 256 - fix; x < 256 + E; x++) if(x >= 256 || !keep[x]) ppu_handlePixelWide(ppu, x, line);
   memcpy(ppu->layerCache, saveCache, sizeof saveCache);
+  memcpy(ppu->bg_pixel_buf, savePixel, sizeof savePixel);
+  memcpy(ppu->bg_prio_buf, savePriority, sizeof savePriority);
+  memcpy(ppu->bg_window_state, saveWindows, sizeof saveWindows);
 }
 static void ppu_handleOPT(Ppu* ppu, int layer, int* lx, int* ly) {
   int x = *lx;
