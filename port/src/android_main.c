@@ -1,4 +1,4 @@
-/* FE4 Enhanced Edition - Android SDL2 frontend, 0.9.4 alpha (complete frontend update).
+/* FE4 Enhanced Edition - Android SDL2 frontend, 0.9.7 alpha (consolidated frontend and renderer update).
  * Uses the LakeSnes core from FE4 PC Port. Includes a fixed screenshot preview.
  * The original project's MIT notices must be retained.
  */
@@ -14,12 +14,43 @@
 #include "cheats.h"
 #include "ra_bridge.h"
 #include <errno.h>
+#include <unistd.h>
 #include "app_features.h"
 
 #define ROM_SHA1 "2b6eb74646a527ba293b0e004db3e0134a28dc6c"
 #define ROM_BYTES (8 * 1024 * 1024)
 #define RATE 48000
 #define FPS 60.0988
+/* The core clock is independent of the display refresh rate. Work in
+ * fractional native frames and allow a tiny early launch, preserving the
+ * signed remainder so the allowance cannot accumulate into a speedup. */
+#define PACER_EARLY_SECONDS 0.00075
+typedef struct { double credit; } FramePacer;
+static void pacer_reset(FramePacer *p) { p->credit=0.0; }
+static int pacer_step(FramePacer *p,double seconds) {
+    if(seconds<0.0)seconds=0.0;
+    if(seconds>0.08)seconds=0.08;
+    p->credit+=seconds*FPS;
+    double ready=p->credit+PACER_EARLY_SECONDS*FPS;
+    if(ready<1.0)return 0;
+    int due=(int)ready;
+    p->credit-=due;
+    /* Bounded catch-up after stalls; never fast-forward seconds of game
+     * or enqueue a burst of stale audio after an interruption. */
+    return due>3?3:due;
+}
+static Uint32 pacer_wait_ms(const FramePacer *p,double work_seconds) {
+    double ms=((1.0-p->credit)/FPS-PACER_EARLY_SECONDS-work_seconds)*1000.0;
+    /* Keep polling controller/touch/Android events every few milliseconds.
+     * Leave the last millisecond to the high-resolution clock; no spin loop. */
+    if(ms>5.0)return 4;
+    if(ms>2.0)return (Uint32)(ms-1.0);
+    return 1;
+}
+static Uint32 menu_wait_ms(double work_seconds) {
+    double ms=(1.0/60.0-work_seconds)*1000.0;
+    return ms>=1.0?(Uint32)ms:0;
+}
 static uint32_t wideBuf[FE4WIDE_W * 239];
 static int16_t samples[8192 * 2];
 static char savepath[1024];
@@ -32,6 +63,16 @@ static char ra_session_account[41];
 enum { DISPLAY_ORIGINAL, DISPLAY_CRT_LIGHT, DISPLAY_CRT_CLASSIC,
        DISPLAY_CRT_PRO, DISPLAY_CRT_ADVANCED, DISPLAY_SMOOTH, DISPLAY_COUNT };
 static int display_setting=DISPLAY_ORIGINAL;
+static int vsync_setting=1, vsync_effective=-1, vsync_pending=0;
+static const char *const vsync_names[2]={"OFF","ON"};
+/* SDL 2.0.18+ supports toggling the existing renderer, so textures,
+ * controller state and emulation never need to be recreated. */
+static int apply_video_sync(SDL_Renderer *renderer) {
+    int rc=SDL_RenderSetVSync(renderer,vsync_setting);
+    vsync_effective=rc==0?vsync_setting:-1;
+    if(rc!=0)SDL_Log("VSync request unavailable: %s",SDL_GetError());
+    return rc==0;
+}
 static int crt_intensity=100, touch_mode=0, touch_size=100, touch_opacity=50, vibration=0;
 static const char *const touch_modes[]={"AUTO","ON","OFF"};
 static const char *const display_names[DISPLAY_COUNT]={
@@ -734,6 +775,27 @@ static int save_screen_fit(int value) {
     char path[1240];if(value<0||value>=FIT_COUNT||!screen_fit_path(path,sizeof path))return 0;
     return write_atomic(path,fit_codes[value],strlen(fit_codes[value]));
 }
+/* Video timing preferences are separate from campaign/save formats. */
+static int video_sync_path(char *path,size_t size) {
+    int n=snprintf(path,size,"%s.videosync",configpath);return n>0&&(size_t)n<size;
+}
+static void load_video_sync(void) {
+    vsync_setting=1;
+    char path[1240],line[24];
+    if(!video_sync_path(path,sizeof path))return;
+    FILE *f=fopen(path,"rb");if(!f)return;
+    if(fgets(line,sizeof line,f)&&fgetc(f)==EOF){
+        if(!strcmp(line,"VSYNC1 OFF\n"))vsync_setting=0;
+        else if(!strcmp(line,"VSYNC1 ON\n"))vsync_setting=1;
+    }
+    fclose(f);
+}
+static int save_video_sync(int value) {
+    char path[1240];
+    if(value<0||value>1||!video_sync_path(path,sizeof path))return 0;
+    const char *data=value?"VSYNC1 ON\n":"VSYNC1 OFF\n";
+    return write_atomic(path,data,strlen(data));
+}
 static int extras_path(char path[1240]) {
     int k=snprintf(path,1240,"%s.extras",configpath);return k>0&&k<1240;
 }
@@ -823,7 +885,7 @@ static void text5(SDL_Renderer *r,int x,int y,int scale,const char *str,Uint8 re
 enum { M_RESUME, M_SLOT, M_SAVE, M_LOAD, M_SPEED, M_AUTO, M_DISPLAY, M_DIFFICULTY, M_DEATH, M_ASSIST,
        M_HEAL, M_GOLD, M_EXP, M_VOLUME, M_MUTE, M_FAST_AUDIO, M_RESET_CONTROLS, M_EXPORT, M_IMPORT, M_COUNT };
 enum { UI_ROOT, UI_CAMPAIGN, UI_SAVES, UI_DISPLAY, UI_GAMEPLAY, UI_ASSISTS,
-       UI_AUDIO, UI_CONTROLS, UI_ACHIEVEMENTS, UI_DIFFICULTY, UI_DEATH, UI_BINDING, UI_RA_LIST, UI_SCREEN_FIT, UI_EXTRAS, UI_CRT, UI_ROOT_COUNT=9 };
+       UI_AUDIO, UI_CONTROLS, UI_ACHIEVEMENTS, UI_DIFFICULTY, UI_DEATH, UI_BINDING, UI_RA_LIST, UI_SCREEN_FIT, UI_EXTRAS, UI_CRT, UI_VIDEO_SYNC, UI_ROOT_COUNT=9 };
 enum { ACT_NONE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT, ACT_OK, ACT_BACK, ACT_MENU };
 typedef struct {
     int open, selected, confirm, block_buttons, display_menu, preview, startup;
@@ -985,6 +1047,7 @@ static void enter_page(Overlay *m,int page) {
     if(count)m->selected=rows[0];
     if(page==UI_DISPLAY)m->preview=display_setting;
     if(page==UI_SCREEN_FIT)m->choice=screen_fit_setting;
+    if(page==UI_VIDEO_SYNC)m->choice=vsync_setting;
     if(page==UI_EXTRAS)m->extra_row=0;
     if(page==UI_DIFFICULTY)m->choice=difficulty_setting;
     if(page==UI_DEATH)m->choice=casual_setting;
@@ -1000,6 +1063,8 @@ static void back_page(Overlay *m) {
         m->selected=previous==UI_DIFFICULTY?M_DIFFICULTY:M_DEATH;
     } else if(previous==UI_EXTRAS) {
         enter_page(m,UI_CONTROLS);m->control_row=CUSTOM_COUNT+2;
+    } else if(previous==UI_VIDEO_SYNC) {
+        enter_page(m,UI_DISPLAY);m->preview=DISPLAY_COUNT+2;
     } else if(previous==UI_CRT) {
         enter_page(m,UI_DISPLAY);m->preview=DISPLAY_COUNT+1;
     } else if(previous==UI_SCREEN_FIT) {
@@ -1095,11 +1160,12 @@ static int handle_menu(Overlay *m,int a,Snes *s,const char *dir,SDL_AudioDeviceI
     if(!m->open) {if(a==ACT_MENU)set_menu(m,1,audio);return 0;}
     if(m->display_menu) {
         if(a==ACT_BACK || a==ACT_MENU) {back_page(m);return 0;}
-        if(a==ACT_UP || a==ACT_LEFT) {m->preview=(m->preview+DISPLAY_COUNT+1)%(DISPLAY_COUNT+2);m->flash=0;}
-        if(a==ACT_DOWN || a==ACT_RIGHT) {m->preview=(m->preview+1)%(DISPLAY_COUNT+2);m->flash=0;}
+        if(a==ACT_UP || a==ACT_LEFT) {m->preview=(m->preview+DISPLAY_COUNT+2)%(DISPLAY_COUNT+3);m->flash=0;}
+        if(a==ACT_DOWN || a==ACT_RIGHT) {m->preview=(m->preview+1)%(DISPLAY_COUNT+3);m->flash=0;}
         if(a==ACT_OK) {
             if(m->preview==DISPLAY_COUNT){enter_page(m,UI_SCREEN_FIT);return 0;}
             if(m->preview==DISPLAY_COUNT+1){enter_page(m,UI_CRT);return 0;}
+            if(m->preview==DISPLAY_COUNT+2){enter_page(m,UI_VIDEO_SYNC);return 0;}
             display_setting=m->preview;
             if(save_config())flash_row(m,m->preview);
             else notify(m,"CONFIG SAVE FAILED");
@@ -1185,6 +1251,14 @@ static int handle_menu(Overlay *m,int a,Snes *s,const char *dir,SDL_AudioDeviceI
             else if(m->extra_row==2)*val=mode_clamp(*val+25*delta,25,100);
             else *val=!*val;
             if(!save_extras()){*val=old;notify(m,"CONFIG SAVE FAILED");}else flash_row(m,m->extra_row);
+        }
+        return 0;
+    }
+    if(m->page==UI_VIDEO_SYNC) {
+        if(a==ACT_UP||a==ACT_DOWN||a==ACT_LEFT||a==ACT_RIGHT){m->choice=1-m->choice;m->flash=0;}
+        if(a==ACT_OK){
+            if(save_video_sync(m->choice)){vsync_setting=m->choice;vsync_pending=1;flash_row(m,m->choice);}
+            else notify(m,"CONFIG SAVE FAILED");
         }
         return 0;
     }
@@ -1374,6 +1448,7 @@ static const char *page_title(int page) {
     case UI_SCREEN_FIT:return "SCREEN FIT";
     case UI_EXTRAS:return "TOUCH / VIBRATION";
     case UI_CRT:return "CRT INTENSITY";
+    case UI_VIDEO_SYNC:return "VIDEO SYNC";
     case UI_GAMEPLAY:return "GAMEPLAY";
     case UI_ASSISTS:return "ASSISTS";
     case UI_AUDIO:return "AUDIO";
@@ -1469,11 +1544,12 @@ static void draw_overlay(SDL_Renderer *r,Overlay *m,Snes *s,const char *dir,int 
             text5(r,250,15,1,"FILTER PREVIEW",162,181,210);
             fill(r,10,31,380,1,164,140,93,255);
             for(int i=0;i<DISPLAY_COUNT;i++) {
-                int y=38+i*18;
-                menu_row(r,m,8,y,153,17,display_names[i],i==m->preview,i==display_setting,0,i);
+                int y=38+i*16;
+                menu_row(r,m,8,y,153,15,display_names[i],i==m->preview,i==display_setting,0,i);
             }
-            menu_row(r,m,8,146,153,17,"SCREEN FIT >",m->preview==DISPLAY_COUNT,0,0,DISPLAY_COUNT);
-            menu_row(r,m,8,164,153,17,"CRT INTENSITY >",m->preview==DISPLAY_COUNT+1,0,0,DISPLAY_COUNT+1);
+            menu_row(r,m,8,134,153,15,"SCREEN FIT >",m->preview==DISPLAY_COUNT,0,0,DISPLAY_COUNT);
+            menu_row(r,m,8,150,153,15,"CRT INTENSITY >",m->preview==DISPLAY_COUNT+1,0,0,DISPLAY_COUNT+1);
+            menu_row(r,m,8,166,153,15,"VIDEO SYNC >",m->preview==DISPLAY_COUNT+2,0,0,DISPLAY_COUNT+2);
             text5(r,12,189,1,fit_names[screen_fit_setting],162,181,210);
             text5(r,175,184,1,"ACTIVE:",162,181,210);
             text5(r,223,184,1,display_names[display_setting],247,223,171);
@@ -1528,6 +1604,19 @@ static void draw_overlay(SDL_Renderer *r,Overlay *m,Snes *s,const char *dir,int 
                 text5(r,264,101,1,"ON-SCREEN INPUT",162,181,210);
                 text5(r,264,115,1,"MULTI-TOUCH",162,181,210);
                 text5(r,15,202,1,"LEFT / RIGHT: CHANGE  B: BACK",190,205,225);
+            } else if(m->page==UI_VIDEO_SYNC) {
+                for(int i=0;i<2;i++){
+                    char label[32];snprintf(label,sizeof label,"VSYNC: %s",vsync_names[i]);
+                    menu_row(r,m,15,49+i*31,175,25,label,m->choice==i,vsync_setting==i,0,i);
+                }
+                fill(r,201,43,1,139,89,99,115,255);
+                text5(r,214,51,1,"DISPLAY SYNC",247,223,171);
+                text5(r,214,70,1,vsync_effective<0?"DRIVER UNAVAILABLE":vsync_effective?"ACTIVE: ON":"ACTIVE: OFF",vsync_effective<0?247:162,vsync_effective<0?187:181,vsync_effective<0?134:210);
+                text5(r,214,96,1,m->choice?"REDUCES SCREEN TEAR":"LOWER SYNC LATENCY",162,181,210);
+                text5(r,214,114,1,"NATIVE GAME SPEED",162,181,210);
+                text5(r,214,132,1,"IMPROVED FRAME PACING",162,181,210);
+                text5(r,214,150,1,"GAME STATE UNCHANGED",162,181,210);
+                text5(r,15,202,1,"D-PAD: SELECT  A: APPLY  B: BACK",190,205,225);
             } else if(m->page==UI_SCREEN_FIT) {
                 for(int i=0;i<FIT_COUNT;i++)menu_row(r,m,15,49+i*31,175,25,fit_names[i],m->choice==i,screen_fit_setting==i,0,i);
                 fill(r,201,43,1,139,89,99,115,255);
@@ -1767,6 +1856,48 @@ static uint16_t buttons(SDL_GameController *g) {
     if ((mask & 0xc0) == 0xc0) mask &= ~0xc0;
     return mask;
 }
+/* A release build cannot use adb run-as. Validate a locally selected ROM
+ * before replacing the private copy. No ROM is bundled or downloaded. */
+static int read_rom_matching(const char *path, uint8_t *rom,const char *expected_hash) {
+    FILE *f=fopen(path,"rb");
+    if(!f)return 0;
+    size_t n=fread(rom,1,ROM_BYTES,f);
+    int extra=fgetc(f), good=n==ROM_BYTES && extra==EOF && !ferror(f);
+    fclose(f);
+    if(!good)return 0;
+    char hash[41];sha1(rom,ROM_BYTES,hash);
+    return !strcmp(hash,expected_hash);
+}
+static int read_supported_rom(const char *path,uint8_t *rom){
+    return read_rom_matching(path,rom,ROM_SHA1);
+}
+/* Validate before atomic replacement; never touch the destination on a reject. */
+static int promote_staged_rom(const char *staging,const char *rompath,uint8_t *rom,const char *expected_hash){
+    return read_rom_matching(staging,rom,expected_hash)&&rename(staging,rompath)==0;
+}
+#ifdef __ANDROID__
+static int import_rom_on_startup(const char *dir,const char *rompath,uint8_t *rom) {
+    char staging[1024];
+    int n=snprintf(staging,sizeof staging,"%s/fe4-naga.import",dir);
+    if(n<0||n>=(int)sizeof staging)return 0;
+    /* The Android picker writes only to the private staging file. */
+    if(unlink(staging)!=0&&errno!=ENOENT)return 0;
+    if(!app_rom_start())return 0;
+    int status=0;
+    while(!status){
+        SDL_Event e;
+        while(SDL_PollEvent(&e)){
+            if(e.type==SDL_QUIT||e.type==SDL_APP_TERMINATING)return 0;
+        }
+        uint8_t ignored[APP_SAVE_BYTES];
+        status=app_document_poll(ignored);
+        if(!status)SDL_Delay(50);
+    }
+    if(status==1&&promote_staged_rom(staging,rompath,rom,ROM_SHA1))return 1;
+    unlink(staging);
+    return 0;
+}
+#endif
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     SDL_SetMainReady();
@@ -1795,14 +1926,19 @@ int main(int argc, char **argv) {
     load_front_config();
     load_screen_fit();
     load_extras();
-    FILE *f = fopen(rompath, "rb");
-    if (!f) { error = "Copy your Project Naga ROM to app storage as fe4-naga.sfc (ADB in this alpha)."; goto done; }
-    rom = malloc(ROM_BYTES);
-    size_t n = rom ? fread(rom, 1, ROM_BYTES, f) : 0;
-    int extra = fgetc(f); fclose(f);
-    if (n != ROM_BYTES || extra != EOF) { error = "Expected the 8 MiB headerless Project Naga ROM."; goto done; }
-    char hash[41]; sha1(rom, ROM_BYTES, hash);
-    if (strcmp(hash, ROM_SHA1)) { error = "ROM SHA-1 does not match the supported Project Naga build."; goto done; }
+    load_video_sync();
+    rom=malloc(ROM_BYTES);
+    if(!rom){error="Not enough memory to load ROM.";goto done;}
+    if(!read_supported_rom(rompath,rom)){
+#ifdef __ANDROID__
+        if(!import_rom_on_startup(dir,rompath,rom)){
+            error="ROM import canceled or invalid. Select your own supported 8 MiB headerless Project Naga ROM when reopening the app.";
+            goto done;
+        }
+#else
+        error="Expected the supported 8 MiB headerless Project Naga ROM.";goto done;
+#endif
+    }
     #ifdef FE4_ENABLE_RA
     ra_original_rom=malloc(ROM_BYTES);
     if(ra_original_rom)memcpy(ra_original_rom,rom,ROM_BYTES);
@@ -1817,11 +1953,12 @@ int main(int argc, char **argv) {
     mode_update_hook();
     fe4wide_attach(s, wideBuf);
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
-    window = SDL_CreateWindow("FE4 Enhanced Edition - 0.9.4 alpha", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, FE4WIDE_W, 224, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    window = SDL_CreateWindow("FE4 Enhanced Edition - 0.9.7 alpha", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, FE4WIDE_W, 224, SDL_WINDOW_FULLSCREEN_DESKTOP);
     if (!window) { error = SDL_GetError(); goto done; }
     renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
     if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     if (!renderer) { error = SDL_GetError(); goto done; }
+    apply_video_sync(renderer);
     SDL_RenderSetLogicalSize(renderer, FE4WIDE_W, 224);
     texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, FE4WIDE_W, 224);
     if (!texture) { error = SDL_GetError(); goto done; }
@@ -1839,7 +1976,9 @@ int main(int argc, char **argv) {
     unsigned shown_withdrawals=0;
     Overlay menu = {0};
     menu.startup=1; snes_runFrame(s); set_menu(&menu,1,audio);
-    double carry = 0.0, elapsed = 0.0, autosave_time = 0.0;
+    double carry = 0.0, autosave_time = 0.0;
+    FramePacer pacer={0};
+    int was_idle=1;
     Uint64 freq = SDL_GetPerformanceFrequency(), last = SDL_GetPerformanceCounter();
     while (running) {
         SDL_Event e;
@@ -1850,7 +1989,8 @@ int main(int argc, char **argv) {
                 if (audio) { SDL_ClearQueuedAudio(audio); SDL_PauseAudioDevice(audio, 1); }
             }
             if (e.type == SDL_APP_DIDENTERFOREGROUND) {
-                paused = 0; elapsed = 0; carry = 0; last = SDL_GetPerformanceCounter();
+                paused = 0; pacer_reset(&pacer); was_idle=1; carry = 0; last = SDL_GetPerformanceCounter();
+                vsync_pending=1;
                 display_release(&display_fx);thumb_release();display_failed=0;
                 if (audio && !menu.open) SDL_PauseAudioDevice(audio, 0);
             }
@@ -1862,7 +2002,7 @@ int main(int argc, char **argv) {
                 int action = menu_action(&e, pad);
                 if(!action)action=touch_event(&e,&menu,pad);
                 if (handle_menu(&menu, action, s, dir, audio)) {
-                    elapsed = 0; carry = 0; autosave_time = 0;
+                    pacer_reset(&pacer); was_idle=1; carry = 0; autosave_time = 0;
                     if (audio) SDL_ClearQueuedAudio(audio);
                 }
             }
@@ -1883,7 +2023,12 @@ int main(int argc, char **argv) {
         if(ra_msg)notify(&menu,ra_msg);
         Uint64 now = SDL_GetPerformanceCounter();
         double dt = (double)(now - last) / (double)freq; last = now;
-        if (paused) { elapsed = 0; SDL_Delay(20); continue; }
+        if (paused) { pacer_reset(&pacer); was_idle=1; SDL_Delay(20); continue; }
+        if(vsync_pending){
+            vsync_pending=0;
+            if(!apply_video_sync(renderer) && menu.open)notify(&menu,"VSYNC UNAVAILABLE - SOFTWARE PACING");
+            pacer_reset(&pacer);was_idle=1;last=SDL_GetPerformanceCounter();dt=0;
+        }
         /* R3 or F1/Esc opens the menu, with L2+R2 as a handheld fallback. */
         int chord = pad && pad_input_down(pad, PAD_LT) && pad_input_down(pad, PAD_RT);
         if(chord && !trigger_chord) handle_menu(&menu,ACT_MENU,s,dir,audio);
@@ -1899,7 +2044,8 @@ int main(int argc, char **argv) {
         vibration_previous=input;
         if (menu.block_buttons && !input && !chord && !(pad && pad_input_down(pad,pad_bindings[PAD_FF]))) menu.block_buttons = 0;
         if (menu.open) {
-            elapsed = 0; carry = 0;
+            pacer_reset(&pacer); was_idle=1; carry = 0;
+            Uint64 menu_start=SDL_GetPerformanceCounter();
             int applied=display_setting; if(menu.display_menu && menu.preview<DISPLAY_COUNT) display_setting=menu.preview;
             if(menu.page==UI_CRT && (display_setting<DISPLAY_CRT_LIGHT||display_setting>DISPLAY_CRT_ADVANCED))display_setting=DISPLAY_CRT_PRO;
             SDL_Rect preview_rect={170,50,224,125};
@@ -1914,8 +2060,12 @@ int main(int argc, char **argv) {
             display_setting=applied;
             if(!drawn) { if(!display_failed)notify(&menu,"FILTER UNAVAILABLE - ORIGINAL");display_failed=1; } else display_failed=0;
             draw_overlay(renderer, &menu, s, dir, 1);
-            draw_touch(renderer,&menu,pad);SDL_RenderPresent(renderer); SDL_Delay(16); continue;
+            draw_touch(renderer,&menu,pad);SDL_RenderPresent(renderer);
+            Uint32 wait=menu_wait_ms((double)(SDL_GetPerformanceCounter()-menu_start)/(double)freq);
+            if(wait)SDL_Delay(wait);
+            continue;
         }
+        if(was_idle){pacer_reset(&pacer);was_idle=0;dt=0.0;last=SDL_GetPerformanceCounter();now=last;}
         if (menu.block_buttons) input = 0;
         const Uint8 *keys = SDL_GetKeyboardState(NULL);
         int fast = !menu.block_buttons && ((pad && pad_input_down(pad, pad_bindings[PAD_FF])) || keys[SDL_SCANCODE_TAB] || (virtual_mask&TOUCH_FAST));
@@ -1925,16 +2075,16 @@ int main(int argc, char **argv) {
             if (audio) SDL_ClearQueuedAudio(audio);
             carry = 0;
         }
-        elapsed += dt > 0.08 ? 0.08 : dt;
         if (auto_setting && states_allowed()) {
             autosave_time += dt > 0.08 ? 0.08 : dt;
             if (autosave_time > 60.0) autosave_time = 60.0;
         } else autosave_time = 0.0;
-        if (elapsed < 1.0 / FPS) { SDL_Delay(1); continue; }
-        int due = (int)(elapsed * FPS);
-        if (due > 3) due = 3;
-        elapsed -= due / FPS;
-        if (elapsed >= 3.0 / FPS) elapsed = 0;
+        int due=pacer_step(&pacer,dt);
+        if(!due){
+            double work=(double)(SDL_GetPerformanceCounter()-now)/(double)freq;
+            SDL_Delay(pacer_wait_ms(&pacer,work));
+            continue;
+        }
         /* Skip intermediate video renders, keeping the audio clock at normal speed. */
         for (int step = 0; step < due; step++) {
             for (int i = 0; i < speed; i++) {

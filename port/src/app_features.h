@@ -26,7 +26,18 @@ static inline int app_document_start(int importing,const uint8_t *data){
     if(app_exception(e))ok=0;
     if(b)(*e)->DeleteLocalRef(e,b);if(c)(*e)->DeleteLocalRef(e,c);(*e)->DeleteLocalRef(e,a);return ok;
 }
-/* 0 pending, 1 exported, 2 imported, 3 canceled, 4 error. */
+/* Open the Android system picker for a ROM, only at startup. */
+static inline int app_rom_start(void){
+    JNIEnv *e=SDL_AndroidGetJNIEnv();if(!e)return 0;
+    jobject a=SDL_AndroidGetActivity();if(!a)return 0;
+    jclass c=(*e)->GetObjectClass(e,a);
+    jmethodID m=c?(*e)->GetMethodID(e,c,"fe4RomDocument","()Z"):NULL;
+    int ok=0;
+    if(!app_exception(e)&&m)ok=(*e)->CallBooleanMethod(e,a,m);
+    if(app_exception(e))ok=0;
+    if(c)(*e)->DeleteLocalRef(e,c);(*e)->DeleteLocalRef(e,a);return ok;
+}
+/* 0 pending, 1 exported or staged ROM, 2 imported, 3 canceled, 4 error. */
 static inline int app_document_poll(uint8_t data[APP_SAVE_BYTES]){
     JNIEnv *e=SDL_AndroidGetJNIEnv();if(!e)return 4;
     jobject a=SDL_AndroidGetActivity();if(!a)return 4;

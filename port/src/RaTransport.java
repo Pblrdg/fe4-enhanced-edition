@@ -35,6 +35,8 @@ public final class RaTransport {
     private static final AtomicInteger generation = new AtomicInteger();
     private static final AtomicInteger loginGeneration = new AtomicInteger();
     private static final int MAX_BODY = 16 * 1024 * 1024;
+    // Exact User-Agent registered by RAdmin on 24/12/2026 (Casual).
+    // Keep it until the project confirms how the new version is registered.
     private static final String USER_AGENT = "FE4EnhancedAndroid/0.9.0 (Android) rcheevos/11.6.0";
 
     private static byte[] packet(int status, byte[] body) {

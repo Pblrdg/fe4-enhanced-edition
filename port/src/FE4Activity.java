@@ -7,12 +7,15 @@ import android.os.Build;
 import android.os.Vibrator;
 import android.os.VibrationEffect;
 import java.io.InputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.OutputStream;
 
-/** Android system document picker. Only the offline 8192-byte battery save
- * is exchanged; no filesystem permissions, ROM, accounts, or checkpoints. */
+/** Android system document picker for the offline battery save and local ROM import.
+ * No filesystem permissions, downloads, account export or checkpoints. */
 public class FE4Activity extends SDLActivity {
-    private static final int REQUEST_EXPORT=7410, REQUEST_IMPORT=7411, BYTES=8192;
+    private static final int REQUEST_EXPORT=7410, REQUEST_IMPORT=7411, REQUEST_ROM=7412, BYTES=8192;
+    private static final int ROM_BYTES=8*1024*1024;
     private boolean busy;
     private byte[] exportData, result;
 
@@ -42,11 +45,45 @@ public class FE4Activity extends SDLActivity {
         });
         return true;
     }
+    /** Release-safe local ROM selection. Native code validates the file hash
+     * and atomically promotes it; no URL, download or storage permission. */
+    public synchronized boolean fe4RomDocument(){
+        if(busy||result!=null)return false;
+        busy=true;exportData=null;
+        runOnUiThread(() -> {
+            try {
+                Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                startActivityForResult(intent,REQUEST_ROM);
+            }catch(Exception ignored){finishDocument(new byte[]{4});}
+        });
+        return true;
+    }
+    private boolean stageRom(android.net.Uri uri){
+        File staging=new File(getFilesDir(),"fe4-naga.import");
+        boolean ok=false;
+        try(InputStream in=getContentResolver().openInputStream(uri)){
+            if(in==null)return false;
+            try(FileOutputStream out=new FileOutputStream(staging,false)){
+                byte[] buf=new byte[32768];int total=0;
+                while(total<ROM_BYTES){
+                    int n=in.read(buf,0,Math.min(buf.length,ROM_BYTES-total));
+                    if(n<=0)return false;
+                    out.write(buf,0,n);total+=n;
+                }
+                if(in.read()!=-1)return false;
+                out.flush();out.getFD().sync();
+            }
+            ok=true;return true;
+        }catch(Exception ignored){return false;}
+        finally{if(!ok)staging.delete();}
+    }
     private synchronized void finishDocument(byte[] bytes){exportData=null;result=bytes;busy=false;}
     public synchronized byte[] fe4DocumentResult(){byte[] r=result;result=null;return r;}
     @Override public void onActivityResult(int request,int code,Intent intent){
         super.onActivityResult(request,code,intent);
-        if(request!=REQUEST_IMPORT&&request!=REQUEST_EXPORT)return;
+        if(request!=REQUEST_IMPORT&&request!=REQUEST_EXPORT&&request!=REQUEST_ROM)return;
         if(code!=Activity.RESULT_OK||intent==null||intent.getData()==null){finishDocument(new byte[]{3});return;}
         final android.net.Uri uri=intent.getData();
         final byte[] snapshot;
@@ -54,7 +91,9 @@ public class FE4Activity extends SDLActivity {
         new Thread(() -> {
             byte[] r={4};
             try {
-                if(request==REQUEST_IMPORT){
+                if(request==REQUEST_ROM){
+                    if(stageRom(uri))r=new byte[]{1};
+                }else if(request==REQUEST_IMPORT){
                     byte[] incoming=new byte[BYTES+1];int pos=1;
                     try(InputStream in=getContentResolver().openInputStream(uri)){
                         if(in==null)throw new java.io.IOException();
