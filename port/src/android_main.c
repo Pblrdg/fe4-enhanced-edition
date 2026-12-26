@@ -82,27 +82,27 @@ static const char *const display_names[DISPLAY_COUNT]={
 #define DISPLAY_W FE4WIDE_W
 /* Output-only framing. Never reconstruct or modify the emulated scene.
  * Default preserves the existing full buffer, including intentional borders. */
-enum { FIT_ORIGINAL, FIT_ADAPTIVE, FIT_FULLSCREEN, FIT_COUNT };
+enum { FIT_ORIGINAL, FIT_ADAPTIVE, FIT_COUNT };
 static int screen_fit_setting=FIT_ORIGINAL, fit_map_frame=0;
-static const char *const fit_names[FIT_COUNT]={"ORIGINAL","ADAPTIVE","FULL SCREEN"};
-static const char *const fit_codes[FIT_COUNT]={"original\n","adaptive\n","fullscreen\n"};
+static int fit_left_limit=0, fit_right_limit=0;
+static const char *const fit_names[FIT_COUNT]={"ORIGINAL","ADAPTIVE"};
+static const char *const fit_codes[FIT_COUNT]={"original\n","adaptive\n"};
 static int display_blank_column(const uint32_t *pixels,int x) {
     for(int y=0;y<DISPLAY_H;y++)if(pixels[y*DISPLAY_W+x]&0x00ffffffu)return 0;
     return 1;
 }
-/* Never crop the original 256-column scene. Only an uninterrupted, one-sided
- * black margin in the existing extension is eligible. Symmetric 4:3 bars,
- * fades, partial-height bars and any visible pixel are left alone. */
+/* Only remove black columns geometrically outside the map. Preserve every
+ * nonblack pixel and all 256 native columns. Center the remaining image at
+ * its original scale, even when both edges have margins or just one pixel. */
 static int display_fit_rects(const uint32_t *pixels,int mode,SDL_Rect *src,SDL_Rect *dst) {
     *src=(SDL_Rect){0,0,DISPLAY_W,DISPLAY_H};*dst=*src;
-    if(mode!=FIT_ADAPTIVE&&mode!=FIT_FULLSCREEN)return 0;
+    if(mode!=FIT_ADAPTIVE)return 0;
     int l=0,r=0;
-    while(l<FE4WIDE_EXT&&display_blank_column(pixels,l))l++;
-    while(r<FE4WIDE_EXT&&display_blank_column(pixels,DISPLAY_W-1-r))r++;
-    if(l>=8&&r==0) {src->x=l;src->w-=l;}
-    else if(r>=8&&l==0)src->w-=r;
-    else return 0;
-    if(mode==FIT_ADAPTIVE){dst->w=src->w;dst->x=(DISPLAY_W-dst->w)/2;}
+    while(l<FE4WIDE_EXT&&l<fit_left_limit&&display_blank_column(pixels,l))l++;
+    while(r<FE4WIDE_EXT&&r<fit_right_limit&&display_blank_column(pixels,DISPLAY_W-1-r))r++;
+    if(l==0&&r==0)return 0;
+    src->x=l;src->w-=l+r;
+    dst->w=src->w;dst->x=(DISPLAY_W-dst->w)/2;
     return 1;
 }
 #include "fe4_preview.inc"
@@ -767,9 +767,15 @@ static void load_screen_fit(void) {
     char path[1240],line[32];
     if(!screen_fit_path(path,sizeof path))return;
     FILE *f=fopen(path,"rb");if(!f)return;
-    if(fgets(line,sizeof line,f)&&fgetc(f)==EOF)for(int i=0;i<FIT_COUNT;i++)
-        if(!strcmp(line,fit_codes[i]))screen_fit_setting=i;
+    int migrate=0;
+    if(fgets(line,sizeof line,f)&&fgetc(f)==EOF) {
+        for(int i=0;i<FIT_COUNT;i++)if(!strcmp(line,fit_codes[i]))screen_fit_setting=i;
+        /* Existing installs that used the removed stretching mode keep
+         * adaptive centering, now always at the original proportions. */
+        if(!strcmp(line,"fullscreen\n")){screen_fit_setting=FIT_ADAPTIVE;migrate=1;}
+    }
     fclose(f);
+    if(migrate)write_atomic(path,fit_codes[FIT_ADAPTIVE],strlen(fit_codes[FIT_ADAPTIVE]));
 }
 static int save_screen_fit(int value) {
     char path[1240];if(value<0||value>=FIT_COUNT||!screen_fit_path(path,sizeof path))return 0;
@@ -883,14 +889,17 @@ static void text5(SDL_Renderer *r,int x,int y,int scale,const char *str,Uint8 re
     text5_alpha(r,x,y,scale,str,red,green,blue,255);
 }
 enum { M_RESUME, M_SLOT, M_SAVE, M_LOAD, M_SPEED, M_AUTO, M_DISPLAY, M_DIFFICULTY, M_DEATH, M_ASSIST,
-       M_HEAL, M_GOLD, M_EXP, M_VOLUME, M_MUTE, M_FAST_AUDIO, M_RESET_CONTROLS, M_EXPORT, M_IMPORT, M_COUNT };
+       M_HEAL, M_GOLD, M_EXP, M_VOLUME, M_MUTE, M_FAST_AUDIO, M_RESET_CONTROLS, M_EXPORT, M_IMPORT, M_EXIT, M_COUNT };
 enum { UI_ROOT, UI_CAMPAIGN, UI_SAVES, UI_DISPLAY, UI_GAMEPLAY, UI_ASSISTS,
-       UI_AUDIO, UI_CONTROLS, UI_ACHIEVEMENTS, UI_DIFFICULTY, UI_DEATH, UI_BINDING, UI_RA_LIST, UI_SCREEN_FIT, UI_EXTRAS, UI_CRT, UI_VIDEO_SYNC, UI_ROOT_COUNT=9 };
+       UI_AUDIO, UI_CONTROLS, UI_ACHIEVEMENTS, UI_DIFFICULTY, UI_DEATH, UI_BINDING, UI_RA_LIST, UI_SCREEN_FIT, UI_EXTRAS, UI_CRT, UI_VIDEO_SYNC, UI_OPTIONS, UI_FILTERS };
+enum { ROOT_PLAY, ROOT_CAMPAIGN, ROOT_SAVES, ROOT_OPTIONS, ROOT_RA, ROOT_EXIT, UI_ROOT_COUNT };
+enum { OPT_GAMEPLAY, OPT_ASSISTS, OPT_AUDIO, OPT_DISPLAY, OPT_FILTERS, OPT_CONTROLS, OPT_COUNT };
+enum { DISPLAY_SCREEN_FIT, DISPLAY_VIDEO_SYNC, DISPLAY_MENU_COUNT };
 enum { ACT_NONE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT, ACT_OK, ACT_BACK, ACT_MENU };
 typedef struct {
-    int open, selected, confirm, block_buttons, display_menu, preview, startup;
+    int open, selected, confirm, block_buttons, filters_menu, preview, startup;
     int page, root_selected, choice, flash_row, last_action, control_row, ra_row, ra_index;
-    int extra_row, document_pending;
+    int extra_row, document_pending, option_selected, display_selected, exit_requested;
     Uint32 flash, last_action_tick;
     char notice[64];
     Uint32 until;
@@ -1017,9 +1026,20 @@ static const int save_rows[]={M_SLOT,M_SAVE,M_LOAD,M_EXPORT,M_IMPORT};
 static const int gameplay_rows[]={M_SPEED,M_AUTO};
 static const int assist_rows[]={M_ASSIST,M_HEAL,M_GOLD,M_EXP};
 static const int audio_rows[]={M_VOLUME,M_MUTE,M_FAST_AUDIO};
-static const char *const root_labels[]={
-    "RESUME GAME","CAMPAIGN","SAVE & LOAD","DISPLAY","GAMEPLAY","ASSISTS","AUDIO","CONTROLS","RETROACHIEVEMENTS"
+static const char *const root_labels[UI_ROOT_COUNT]={
+    "RESUME GAME","CAMPAIGN","SAVE & LOAD","OPTIONS","RETROACHIEVEMENTS","EXIT"
 };
+static const int root_pages[UI_ROOT_COUNT]={
+    UI_ROOT,UI_CAMPAIGN,UI_SAVES,UI_OPTIONS,UI_ACHIEVEMENTS,UI_ROOT
+};
+static const char *const option_labels[OPT_COUNT]={
+    "GAMEPLAY","ASSISTS","AUDIO","DISPLAY","FILTERS","CONTROLS"
+};
+static const int option_pages[OPT_COUNT]={
+    UI_GAMEPLAY,UI_ASSISTS,UI_AUDIO,UI_DISPLAY,UI_FILTERS,UI_CONTROLS
+};
+static const char *const display_menu_labels[DISPLAY_MENU_COUNT]={"SCREEN FIT","VIDEO SYNC"};
+static const int display_menu_pages[DISPLAY_MENU_COUNT]={UI_SCREEN_FIT,UI_VIDEO_SYNC};
 static const int *page_rows(int page,int *count) {
     switch(page) {
     case UI_CAMPAIGN: *count=2; return campaign_rows;
@@ -1034,18 +1054,20 @@ static void flash_row(Overlay *m,int row) {
     m->flash=SDL_GetTicks()+450; m->flash_row=row;
 }
 static void set_menu(Overlay *m, int open, SDL_AudioDeviceID audio) {
-    touch_clear();m->open=open; m->confirm=0; m->display_menu=0;
-    m->page=UI_ROOT; m->root_selected=0; m->selected=M_RESUME; m->flash=0;
+    touch_clear();m->open=open; m->confirm=0; m->filters_menu=0;
+    m->page=UI_ROOT; m->root_selected=ROOT_PLAY; m->option_selected=OPT_GAMEPLAY; m->display_selected=DISPLAY_SCREEN_FIT; m->selected=M_RESUME; m->flash=0;
     if(!open)m->block_buttons=1;
     if(audio) {SDL_ClearQueuedAudio(audio); SDL_PauseAudioDevice(audio,open);}
 }
 static void enter_page(Overlay *m,int page) {
-    m->page=page; m->display_menu=page==UI_DISPLAY;
+    m->page=page; m->filters_menu=page==UI_FILTERS;
     m->confirm=0; m->flash=0; m->notice[0]=0;
     int count;
     const int *rows=page_rows(page,&count);
     if(count)m->selected=rows[0];
-    if(page==UI_DISPLAY)m->preview=display_setting;
+    if(page==UI_FILTERS)m->preview=display_setting;
+    if(page==UI_OPTIONS)m->option_selected=OPT_GAMEPLAY;
+    if(page==UI_DISPLAY)m->display_selected=DISPLAY_SCREEN_FIT;
     if(page==UI_SCREEN_FIT)m->choice=screen_fit_setting;
     if(page==UI_VIDEO_SYNC)m->choice=vsync_setting;
     if(page==UI_EXTRAS)m->extra_row=0;
@@ -1064,17 +1086,23 @@ static void back_page(Overlay *m) {
     } else if(previous==UI_EXTRAS) {
         enter_page(m,UI_CONTROLS);m->control_row=CUSTOM_COUNT+2;
     } else if(previous==UI_VIDEO_SYNC) {
-        enter_page(m,UI_DISPLAY);m->preview=DISPLAY_COUNT+2;
+        enter_page(m,UI_DISPLAY);m->display_selected=DISPLAY_VIDEO_SYNC;
     } else if(previous==UI_CRT) {
-        enter_page(m,UI_DISPLAY);m->preview=DISPLAY_COUNT+1;
+        enter_page(m,UI_FILTERS);m->preview=DISPLAY_COUNT;
     } else if(previous==UI_SCREEN_FIT) {
-        enter_page(m,UI_DISPLAY);m->preview=DISPLAY_COUNT;
+        enter_page(m,UI_DISPLAY);m->display_selected=DISPLAY_SCREEN_FIT;
     } else if(previous==UI_RA_LIST) {
         enter_page(m,UI_ACHIEVEMENTS);m->ra_row=2;
     } else if(previous==UI_BINDING) {
         int control_row=m->control_row;
         enter_page(m,UI_CONTROLS);m->control_row=control_row;
-    } else enter_page(m,UI_ROOT);
+    } else {
+        for(int i=0;i<OPT_COUNT;i++)if(previous==option_pages[i]){
+            enter_page(m,UI_OPTIONS);m->option_selected=i;return;
+        }
+        enter_page(m,UI_ROOT);
+        for(int i=ROOT_CAMPAIGN;i<ROOT_EXIT;i++)if(previous==root_pages[i])m->root_selected=i;
+    }
 }
 static int ra_locked(void) {
     int rs=ra_state();
@@ -1151,21 +1179,19 @@ static void option_adjust(Overlay *m,int delta) {
     else notify(m,"CONFIG SAVE FAILED");
 }
 static int handle_menu(Overlay *m,int a,Snes *s,const char *dir,SDL_AudioDeviceID audio) {
-    if(!a)return 0;
+    if(!a||m->exit_requested)return 0;
     if(m->document_pending){notify(m,"FINISH DOCUMENT PICKER");return 0;}
     /* Guard controllers that report the same physical press twice. */
     Uint32 now=SDL_GetTicks();
     if(a==m->last_action && (Uint32)(now-m->last_action_tick)<100)return 0;
     m->last_action=a; m->last_action_tick=now;
     if(!m->open) {if(a==ACT_MENU)set_menu(m,1,audio);return 0;}
-    if(m->display_menu) {
+    if(m->filters_menu) {
         if(a==ACT_BACK || a==ACT_MENU) {back_page(m);return 0;}
-        if(a==ACT_UP || a==ACT_LEFT) {m->preview=(m->preview+DISPLAY_COUNT+2)%(DISPLAY_COUNT+3);m->flash=0;}
-        if(a==ACT_DOWN || a==ACT_RIGHT) {m->preview=(m->preview+1)%(DISPLAY_COUNT+3);m->flash=0;}
+        if(a==ACT_UP || a==ACT_LEFT) {m->preview=(m->preview+DISPLAY_COUNT)%(DISPLAY_COUNT+1);m->flash=0;}
+        if(a==ACT_DOWN || a==ACT_RIGHT) {m->preview=(m->preview+1)%(DISPLAY_COUNT+1);m->flash=0;}
         if(a==ACT_OK) {
-            if(m->preview==DISPLAY_COUNT){enter_page(m,UI_SCREEN_FIT);return 0;}
-            if(m->preview==DISPLAY_COUNT+1){enter_page(m,UI_CRT);return 0;}
-            if(m->preview==DISPLAY_COUNT+2){enter_page(m,UI_VIDEO_SYNC);return 0;}
+            if(m->preview==DISPLAY_COUNT){enter_page(m,UI_CRT);return 0;}
             display_setting=m->preview;
             if(save_config())flash_row(m,m->preview);
             else notify(m,"CONFIG SAVE FAILED");
@@ -1176,6 +1202,7 @@ static int handle_menu(Overlay *m,int a,Snes *s,const char *dir,SDL_AudioDeviceI
         if (a == ACT_MENU || a == ACT_BACK) { m->confirm = 0; return 0; }
         if (a != ACT_OK) return 0;
         int row = m->confirm - 1; m->confirm = 0;
+        if(row==M_EXIT){m->exit_requested=1;touch_clear();return 0;}
         if((ra_locked()&&(row==M_DEATH||(row>=M_HEAL&&row<=M_EXP)))||(!states_allowed()&&(row==M_LOAD||row==M_SAVE))){
             notify(m,"LOCKED FOR RA SESSION");return 0;
         }
@@ -1228,9 +1255,20 @@ static int handle_menu(Overlay *m,int a,Snes *s,const char *dir,SDL_AudioDeviceI
         if(a==ACT_UP)m->root_selected=(m->root_selected+UI_ROOT_COUNT-1)%UI_ROOT_COUNT;
         if(a==ACT_DOWN)m->root_selected=(m->root_selected+1)%UI_ROOT_COUNT;
         if(a==ACT_OK || a==ACT_RIGHT) {
-            if(m->root_selected==0) {if(a==ACT_OK)resume_game(m,s,dir,audio);}
-            else enter_page(m,m->root_selected);
+            if(m->root_selected==ROOT_PLAY) {if(a==ACT_OK)resume_game(m,s,dir,audio);}
+            else if(m->root_selected==ROOT_EXIT) {if(a==ACT_OK)m->confirm=M_EXIT+1;}
+            else enter_page(m,root_pages[m->root_selected]);
         }
+        return 0;
+    }
+    if(m->page==UI_OPTIONS) {
+        if(a==ACT_UP||a==ACT_DOWN)m->option_selected=(m->option_selected+OPT_COUNT+(a==ACT_UP?-1:1))%OPT_COUNT;
+        if(a==ACT_OK||a==ACT_RIGHT)enter_page(m,option_pages[m->option_selected]);
+        return 0;
+    }
+    if(m->page==UI_DISPLAY) {
+        if(a==ACT_UP||a==ACT_DOWN)m->display_selected=(m->display_selected+DISPLAY_MENU_COUNT+(a==ACT_UP?-1:1))%DISPLAY_MENU_COUNT;
+        if(a==ACT_OK||a==ACT_RIGHT)enter_page(m,display_menu_pages[m->display_selected]);
         return 0;
     }
     if(m->page==UI_CRT) {
@@ -1445,6 +1483,8 @@ static const char *page_title(int page) {
     case UI_CAMPAIGN:return "CAMPAIGN";
     case UI_SAVES:return "SAVE / LOAD";
     case UI_DISPLAY:return "DISPLAY";
+    case UI_OPTIONS:return "OPTIONS";
+    case UI_FILTERS:return "FILTERS";
     case UI_SCREEN_FIT:return "SCREEN FIT";
     case UI_EXTRAS:return "TOUCH / VIBRATION";
     case UI_CRT:return "CRT INTENSITY";
@@ -1535,22 +1575,21 @@ static void draw_thumbnail(SDL_Renderer *r,const char *dir,int slot) {
 static void draw_overlay(SDL_Renderer *r,Overlay *m,Snes *s,const char *dir,int speeding) {
     SDL_SetRenderDrawBlendMode(r,SDL_BLENDMODE_BLEND);
     if(m->open) {
-        if(m->display_menu) {
+        if(m->filters_menu) {
             /* Do not cover the existing fixed preview at (170,50,224,125). */
             navy(r,0,0,400,49);navy(r,0,49,169,128);
             navy(r,395,49,5,128);navy(r,0,177,400,47);
             frame(r,169,49,226,127,1);
-            text5(r,12,10,2,"DISPLAY",247,223,171);
+            text5(r,12,10,2,"FILTERS",247,223,171);
             text5(r,250,15,1,"FILTER PREVIEW",162,181,210);
             fill(r,10,31,380,1,164,140,93,255);
             for(int i=0;i<DISPLAY_COUNT;i++) {
                 int y=38+i*16;
                 menu_row(r,m,8,y,153,15,display_names[i],i==m->preview,i==display_setting,0,i);
             }
-            menu_row(r,m,8,134,153,15,"SCREEN FIT >",m->preview==DISPLAY_COUNT,0,0,DISPLAY_COUNT);
-            menu_row(r,m,8,150,153,15,"CRT INTENSITY >",m->preview==DISPLAY_COUNT+1,0,0,DISPLAY_COUNT+1);
-            menu_row(r,m,8,166,153,15,"VIDEO SYNC >",m->preview==DISPLAY_COUNT+2,0,0,DISPLAY_COUNT+2);
-            text5(r,12,189,1,fit_names[screen_fit_setting],162,181,210);
+            menu_row(r,m,8,134,153,15,"CRT INTENSITY >",m->preview==DISPLAY_COUNT,0,0,DISPLAY_COUNT);
+            char intensity[24];snprintf(intensity,sizeof intensity,"INTENSITY: %d%%",crt_intensity);
+            text5(r,12,164,1,intensity,162,181,210);
             text5(r,175,184,1,"ACTIVE:",162,181,210);
             text5(r,223,184,1,display_names[display_setting],247,223,171);
             text5(r,12,202,1,"D-PAD: PREVIEW  A: APPLY  B: BACK",190,205,225);
@@ -1579,19 +1618,39 @@ static void draw_overlay(SDL_Renderer *r,Overlay *m,Snes *s,const char *dir,int 
             if(m->page==UI_ROOT) {
                 for(int i=0;i<UI_ROOT_COUNT;i++) {
                     const char *label=(i==0&&m->startup)?"BEGIN / CONTINUE":root_labels[i];
-                    menu_row(r,m,15,43+i*16,175,15,label,i==m->root_selected,0,0,i);
+                    menu_row(r,m,15,43+i*24,175,21,label,i==m->root_selected,0,0,i);
                 }
                 fill(r,201,43,1,151,89,99,115,255);
                 text5(r,214,46,1,"CURRENT SETTINGS",247,223,171);
                 detail(r,214,61,"DIFFICULTY",difficulty_names[difficulty_setting]);
                 detail(r,214,88,"PERMADEATH",casual_setting?"CASUAL BETA":"CLASSIC");
-                detail(r,214,115,"DISPLAY",display_names[display_setting]);
+                detail(r,214,115,"FILTER",display_names[display_setting]);
                 char speed[20];snprintf(speed,sizeof speed,"X%d / AUTO %s",speed_setting,(auto_setting&&states_allowed())?"ON":"OFF");
                 detail(r,214,142,"FAST FORWARD",speed);
                 char sound[24];
                 if(mute_setting)strcpy(sound,"MUTED");else snprintf(sound,sizeof sound,"%d%%",volume_setting);
                 detail(r,214,169,"AUDIO",sound);
                 text5(r,15,202,1,m->startup?"D-PAD: SELECT  A: OPEN / START":"D-PAD: SELECT  A: OPEN  B/R3: RESUME",190,205,225);
+            } else if(m->page==UI_OPTIONS) {
+                for(int i=0;i<OPT_COUNT;i++)menu_row(r,m,15,43+i*24,175,21,option_labels[i],m->option_selected==i,0,0,i);
+                fill(r,201,43,1,151,89,99,115,255);
+                text5(r,214,46,1,"CURRENT SETTINGS",247,223,171);
+                char speed[32],sound[24];
+                snprintf(speed,sizeof speed,"X%d / AUTO %s",speed_setting,(auto_setting&&states_allowed())?"ON":"OFF");
+                if(mute_setting)strcpy(sound,"MUTED");else snprintf(sound,sizeof sound,"%d%%",volume_setting);
+                detail(r,214,61,"FAST FORWARD",speed);
+                detail(r,214,88,"ASSISTS",assist_setting?"ON":"OFF");
+                detail(r,214,115,"AUDIO",sound);
+                detail(r,214,142,"SCREEN FIT",fit_names[screen_fit_setting]);
+                detail(r,214,169,"FILTER",display_names[display_setting]);
+                text5(r,15,202,1,"D-PAD: SELECT  A: OPEN  B: BACK",190,205,225);
+            } else if(m->page==UI_DISPLAY) {
+                for(int i=0;i<DISPLAY_MENU_COUNT;i++)menu_row(r,m,15,49+i*31,175,25,display_menu_labels[i],m->display_selected==i,0,0,i);
+                fill(r,201,43,1,139,89,99,115,255);
+                text5(r,214,51,1,"CURRENT SETTINGS",247,223,171);
+                detail(r,214,75,"SCREEN FIT",fit_names[screen_fit_setting]);
+                detail(r,214,112,"VIDEO SYNC",vsync_setting?"ON":"OFF");
+                text5(r,15,202,1,"D-PAD: SELECT  A: OPEN  B: BACK",190,205,225);
             } else if(m->page==UI_EXTRAS) {
                 char labels[4][32];
                 snprintf(labels[0],32,"TOUCH: %s",touch_modes[touch_mode]);
@@ -1624,12 +1683,9 @@ static void draw_overlay(SDL_Renderer *r,Overlay *m,Snes *s,const char *dir,int 
                 if(m->choice==FIT_ORIGINAL) {
                     text5(r,214,73,1,"UNCHANGED WIDESCREEN",162,181,210);
                     text5(r,214,89,1,"DEFAULT MODE",162,181,210);
-                } else if(m->choice==FIT_ADAPTIVE) {
+                } else {
                     text5(r,214,73,1,"CENTERS VISIBLE AREA",162,181,210);
                     text5(r,214,89,1,"KEEPS PROPORTIONS",162,181,210);
-                } else {
-                    text5(r,214,73,1,"FILLS THE WIDTH",162,181,210);
-                    text5(r,214,89,1,"HORIZONTAL STRETCH",247,187,134);
                 }
                 text5(r,214,123,1,"NO SCENE CHANGES",162,181,210);
                 text5(r,214,139,1,"RA: ORIGINAL OUTPUT",162,181,210);
@@ -1793,9 +1849,10 @@ static void draw_overlay(SDL_Renderer *r,Overlay *m,Snes *s,const char *dir,int 
                 fill(r,0,0,400,224,0,0,0,140);
                 navy(r,48,66,304,92);frame(r,48,66,304,92,1);
                 int row=m->confirm-1;
-                const char *q=row==M_IMPORT?"IMPORT OFFLINE BATTERY SAVE?":row==M_RESET_CONTROLS?"RESTORE DEFAULT CONTROLS?":row==M_DEATH?"ENABLE EXPERIMENTAL CASUAL?":row==M_SAVE?"OVERWRITE THIS SLOT?":row==M_LOAD?"LOAD SELECTED STATE?":"APPLY ASSIST TO ALL UNITS?";
+                const char *q=row==M_EXIT?"EXIT GAME?":row==M_IMPORT?"IMPORT OFFLINE BATTERY SAVE?":row==M_RESET_CONTROLS?"RESTORE DEFAULT CONTROLS?":row==M_DEATH?"ENABLE EXPERIMENTAL CASUAL?":row==M_SAVE?"OVERWRITE THIS SLOT?":row==M_LOAD?"LOAD SELECTED STATE?":"APPLY ASSIST TO ALL UNITS?";
                 text5(r,60,80,1,q,245,224,175);
-                if(row==M_IMPORT)text5(r,60,102,1,"CURRENT SAVE WILL BE BACKED UP",195,210,221);
+                if(row==M_EXIT)text5(r,60,102,1,m->startup?"RETURN TO ANDROID":"UNSAVED PROGRESS WILL BE LOST",195,210,221);
+                else if(row==M_IMPORT)text5(r,60,102,1,"CURRENT SAVE WILL BE BACKED UP",195,210,221);
                 else if(row==M_RESET_CONTROLS)text5(r,60,102,1,"ONLY CONTROL BINDINGS RESET",195,210,221);
                 else if(row==M_DEATH)text5(r,60,102,1,"CASUAL BACKUP WILL BE SAVED",195,210,221);
                 else if(row>=M_HEAL&&row<=M_EXP)text5(r,60,102,1,"RECOVERY SLOT WILL HOLD BACKUP",195,210,221);
@@ -2005,6 +2062,7 @@ int main(int argc, char **argv) {
                     pacer_reset(&pacer); was_idle=1; carry = 0; autosave_time = 0;
                     if (audio) SDL_ClearQueuedAudio(audio);
                 }
+                if(menu.exit_requested){running=0;break;}
             }
         }
         if (!running) break;
@@ -2046,11 +2104,11 @@ int main(int argc, char **argv) {
         if (menu.open) {
             pacer_reset(&pacer); was_idle=1; carry = 0;
             Uint64 menu_start=SDL_GetPerformanceCounter();
-            int applied=display_setting; if(menu.display_menu && menu.preview<DISPLAY_COUNT) display_setting=menu.preview;
+            int applied=display_setting; if(menu.filters_menu && menu.preview<DISPLAY_COUNT) display_setting=menu.preview;
             if(menu.page==UI_CRT && (display_setting<DISPLAY_CRT_LIGHT||display_setting>DISPLAY_CRT_ADVANCED))display_setting=DISPLAY_CRT_PRO;
             SDL_Rect preview_rect={170,50,224,125};
             int drawn=1;
-            if(menu.display_menu||menu.page==UI_CRT) drawn=display_draw(renderer,texture,&display_fx,&preview_rect);
+            if(menu.filters_menu||menu.page==UI_CRT) drawn=display_draw(renderer,texture,&display_fx,&preview_rect);
             else {
                 /* SDL logical scaling may leave letterbox pixels outside the viewport.
                  * Clear the whole backbuffer every frame, not just the menu rectangle. */
@@ -2111,7 +2169,7 @@ int main(int argc, char **argv) {
             autosave_time = 0;
             notify(&menu, state_io(s, dir, 0, 1) ? "AUTO CHECKPOINT SAVED" : "AUTO SAVE FAILED");
         }
-        fit_map_frame=!ra_active && s->ppu->widePolicy && player_map(s);
+        fit_map_frame=!ra_active && fe4wide_frameMargins(s,&fit_left_limit,&fit_right_limit);
         if(!display_draw(renderer,texture,&display_fx,NULL)) { if(!display_failed)notify(&menu,"FILTER UNAVAILABLE - ORIGINAL");display_failed=1; } else display_failed=0;
         draw_overlay(renderer, &menu, s, dir, speed);
         draw_touch(renderer,&menu,pad);SDL_RenderPresent(renderer);
