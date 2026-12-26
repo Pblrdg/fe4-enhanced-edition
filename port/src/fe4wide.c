@@ -89,7 +89,9 @@ static void policy(Ppu* p, int line, PpuWideLine* out, void* ctx) {
   }
   if(is_battle_bg_line(p)) {
     out->enabled = true;
-    out->layerMode[0] = PPU_WIDE_HIDE;
+    // BG1 is the independently scrolling battle foreground. Sample its native
+    // tilemap with the same scroll, priority and transparency as the center.
+    out->layerMode[0] = PPU_WIDE_NORMAL;
     out->layerMode[1] = PPU_WIDE_NORMAL;
     // Battle backgrounds: sky/scenery rows are 400 pixels of art (x 56..455) with one filler tile repeated
     // outside; ground rows are real art across the whole 512. Only rows whose outside is filler are limited.
